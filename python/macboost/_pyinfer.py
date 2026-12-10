@@ -113,35 +113,7 @@ class PyModel:
         # (rows, trees) working set, chunked to bound peak memory.
         chunk = max(1, 2_000_000 // T)
         for s in range(0, n, chunk):
-            Xc = X[s:s + chunk]
-            m = Xc.shape[0]
-            pos = np.broadcast_to(off, (m, T)).copy()   # global node ids
-            for _ in range(p["depth"]):
-                f = feature[pos]
-                split = f >= 0
-                if not split.any():
-                    break
-                v = np.take_along_axis(Xc, np.where(split, f, 0), axis=1)
-                fl = flags[pos]
-                left = v <= threshold[pos]
-                nan = np.isnan(v)
-                if nan.any():
-                    left = np.where(nan, (fl & 1) != 0, left)
-                if cat is not None:
-                    cat_nodes = (fl & 2) != 0
-                    if cat_nodes.any():
-                        data_bins = self.num_bins - 1
-                        c = np.where(np.isfinite(v), np.rint(v), -1) \
-                              .astype(np.int64)
-                        bad = (c < 0) | (c >= data_bins)
-                        c = np.where(bad, data_bins, c)
-                        words = cat[pos, c >> 5]
-                        member = ((words >> (c & 31).astype(np.uint64)) & 1) \
-                            .astype(bool)
-                        left = np.where(cat_nodes, member, left)
-                # children live at 2i+1 / 2i+2 in each tree's local heap
-                local = pos - off
-                pos = np.where(split, off + 2 * local + 1 + ~left, pos)
+            pos = self._route(X[s:s + chunk], p)
             contrib = leaf[pos]                          # (m, trees)
             oc = out[s:s + chunk]
             if K == 1:
@@ -152,6 +124,60 @@ class PyModel:
                     oc[:, k] += contrib[:, k::K].sum(axis=1, dtype=np.float64) \
                         .astype(np.float32)
         return out[:, 0] if K == 1 else out
+
+    def _check_input(self, X):
+        X = np.asarray(X, dtype=np.float32)
+        if self.projection is not None:
+            X = self.projection.apply(X)
+        if X.ndim != 2 or X.shape[1] != self.num_features:
+            raise ValueError(f"X must be (n, {self.num_features}), got {X.shape}")
+        return X
+
+    def apply(self, X):
+        """Leaf heap index per (row, tree), like the native apply()."""
+        X = self._check_input(X)
+        T = len(self.trees)
+        if T == 0 or X.shape[0] == 0:
+            return np.zeros((X.shape[0], T), dtype=np.int32)
+        p = self._pack()
+        chunk = max(1, 2_000_000 // T)
+        return np.concatenate([(self._route(X[s:s + chunk], p) - p["off"]).astype(np.int32)
+                               for s in range(0, X.shape[0], chunk)])
+
+    def _route(self, Xc, p):
+        """Global node id of the leaf each row of Xc reaches in every tree."""
+        off, feature, threshold = p["off"], p["feature"], p["threshold"]
+        flags, cat = p["flags"], p["catMask"]
+        T = off.size
+        m = Xc.shape[0]
+        pos = np.broadcast_to(off, (m, T)).copy()   # global node ids
+        for _ in range(p["depth"]):
+            f = feature[pos]
+            split = f >= 0
+            if not split.any():
+                break
+            v = np.take_along_axis(Xc, np.where(split, f, 0), axis=1)
+            fl = flags[pos]
+            left = v <= threshold[pos]
+            nan = np.isnan(v)
+            if nan.any():
+                left = np.where(nan, (fl & 1) != 0, left)
+            if cat is not None:
+                cat_nodes = (fl & 2) != 0
+                if cat_nodes.any():
+                    data_bins = self.num_bins - 1
+                    c = np.where(np.isfinite(v), np.rint(v), -1) \
+                          .astype(np.int64)
+                    bad = (c < 0) | (c >= data_bins)
+                    c = np.where(bad, data_bins, c)
+                    words = cat[pos, c >> 5]
+                    member = ((words >> (c & 31).astype(np.uint64)) & 1) \
+                        .astype(bool)
+                    left = np.where(cat_nodes, member, left)
+            # children live at 2i+1 / 2i+2 in each tree's local heap
+            local = pos - off
+            pos = np.where(split, off + 2 * local + 1 + ~left, pos)
+        return pos
 
     def predict(self, X):
         out = self.predict_raw(X)

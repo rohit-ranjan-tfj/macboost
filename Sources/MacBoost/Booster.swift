@@ -11,8 +11,13 @@ public enum Objective: UInt32 {
     case poisson = 5          // poisson deviance, log link
     case tweedie = 6          // tweedie deviance, log link, power in (1,2)
     case multiclass = 7       // softmax; set numClasses
+    // Learning to rank (fork), XGBoost LambdaMART; set MacBooster.queryGroups.
+    case rankPairwise = 8
+    case rankNDCG = 9
+    case rankMAP = 10
 
     var usesLogLink: Bool { self == .poisson || self == .tweedie }
+    var isRanking: Bool { self == .rankPairwise || self == .rankNDCG || self == .rankMAP }
 }
 
 public struct BoosterParams {
@@ -38,6 +43,23 @@ public struct BoosterParams {
     /// `gossOtherRate` sample of the rest (gradients amplified by
     /// (1-a)/b), like LightGBM's data_sample_strategy=goss.
     public var goss = false
+    /// DART (fork, XGBoost booster="dart"): each round drops a random subset
+    /// of the earlier trees while computing gradients, then rescales
+    /// (normalize_type "tree": dropped x k/(k+lr), new 1/(k+lr); "forest":
+    /// both 1/(1+lr); lr = learningRate, k = trees dropped). Weights are baked
+    /// into the stored leaves, so the saved model is a plain ensemble.
+    /// (The C API also turns it on for rateDrop > 0 or oneDrop, as XGBoost
+    /// 3.4's tree booster does.)
+    public var dart = false
+    /// How raw float input is binned (fork): quantile (default) or levels.
+    public var binMode: BinMode = .quantile
+    public var rateDrop: Float = 0
+    public var skipDrop: Float = 0
+    public var oneDrop = false
+    /// sample_type "weighted": drop probability proportional to tree weight.
+    public var dartWeightedSampling = false
+    /// normalize_type "forest" instead of "tree".
+    public var dartNormalizeForest = false
     public var gossTopRate: Float = 0.2
     public var gossOtherRate: Float = 0.1
     /// Huber delta / quantile level (LightGBM's shared `alpha`).
@@ -50,13 +72,40 @@ public struct BoosterParams {
     public var subsample: Float = 1.0
     /// Per-tree feature sampling fraction (colsample_bytree). 1 = off.
     public var featureFraction: Float = 1.0
+    /// XGBoost colsample_bylevel: each depth draws this fraction (exact
+    /// count, at least 1) of the tree's sampled features.
+    public var colsampleByLevel: Float = 1.0
+    /// XGBoost colsample_bynode: each node draws this fraction of its
+    /// level's features. Fractions compose multiplicatively.
+    public var colsampleByNode: Float = 1.0
     /// Per-feature monotone constraints (+1 increasing, -1 decreasing, 0
     /// none), LightGBM's basic enforcement mode. Count must equal cols.
     public var monotoneConstraints: [Int]?
+    /// Ranking (XGBoost names): pairs start in the top `rankTopK` positions
+    /// (lambdarank_num_pair_per_sample, "topk" method), gain 2^rel - 1
+    /// (ndcg_exp_gain), delta / (|score diff| + 0.01)
+    /// (lambdarank_score_normalization), log2(1 + S) / S group scaling
+    /// (lambdarank_normalization).
+    public var rankTopK = 32
+    public var ndcgExpGain = true
+    public var rankScoreNormalization = true
+    public var rankNormalization = true
+    /// Truncation of the ndcg / map metric (XGBoost "ndcg@k"); nil = rankTopK.
+    public var metricTopK: Int?
+    /// XGBoost interaction_constraints: groups of feature indices allowed
+    /// to interact. A split's path may only use features sharing one group;
+    /// a feature in no group can only interact with itself. At most 64
+    /// groups.
+    public var interactionConstraints: [[Int]]?
     /// Validation metric; .auto picks the objective's default.
     public var metric: EvalMetric = .auto
     /// Number of classes for the multiclass objective (labels 0..<K).
     public var numClasses: Int = 1
+    /// Multi-target (fork, XGBoost multi_strategy="one_output_per_tree"):
+    /// numTargets > 1 grows one tree per target per round, each on the
+    /// objective's gradients for its target; labels are target-major
+    /// (target k at k * rows ..< (k+1) * rows). Base score per target.
+    public var numTargets: Int = 1
     /// LightGBM-style leaf-wise (best-first) growth: grow each tree by
     /// repeatedly splitting the open leaf with the highest gain until this
     /// many leaves exist (or no split clears minSplitGain). nil keeps
@@ -67,12 +116,25 @@ public struct BoosterParams {
     /// still accepts full-width X at predict time). Set automatically by
     /// feature selection; composes with featureFraction sampling.
     public var allowedFeatures: Set<Int>?
+    /// Seed for row/column sampling and GOSS (XGBoost `random_state`). 0
+    /// reproduces the unseeded behaviour exactly; other values draw
+    /// different, but still deterministic, samples.
+    public var seed: UInt64 = 0
+    /// L1 regularisation on leaf weights (XGBoost `reg_alpha`).
+    public var regAlpha: Float = 0
+    /// Cap on each leaf's |weight| before the learning rate (XGBoost
+    /// `max_delta_step`); 0 = no cap.
+    public var maxDeltaStep: Float = 0
     public init() {}
 }
 
 public enum EvalMetric: String, CaseIterable {
     case auto, rmse, mae, logloss, auc, pinball, poisson, tweedie
     case multiLogloss = "multi_logloss"
+    case ndcg, map
+    /// Pearson / Spearman correlation of predictions and labels (fork); with
+    /// eval eras, the mean over eras.
+    case corr, spearman
 }
 
 /// Read-only strided view over a caller-owned float matrix:
@@ -103,6 +165,14 @@ public struct EvalSet {
     public let featureMajor: [Float]
     public let rows: Int
     public let labels: [Float]
+    /// Ranking: query group sizes (contiguous rows) and optional per-group weights.
+    public var groups: [Int]?
+    public var groupWeights: [Float]?
+    /// Per-row group ids (eras) for per-group metrics (corr, spearman).
+    public var eras: [Int32]?
+    /// Already-binned rows (fork: MacBooster.fit(binned:validBinned:)); then
+    /// featureMajor is unused.
+    var binned: MTLBuffer?
     public init(featureMajor: [Float], rows: Int, labels: [Float]) {
         self.featureMajor = featureMajor
         self.rows = rows
@@ -169,9 +239,15 @@ struct BinParams {
     var numSamples: UInt32; var numFeatures: UInt32; var numBins: UInt32
     var rowStride: UInt32; var colStride: UInt32
 }
+private struct RankParams {
+    var numSamples: UInt32; var numGroups: UInt32; var topK: UInt32; var kind: UInt32
+    var expGain: UInt32; var scoreNorm: UInt32; var normalization: UInt32
+}
+
 private struct GradParams {
     var numSamples: UInt32; var objective: UInt32
     var alpha: Float; var aux: Float; var hasWeights: UInt32
+    var offset: UInt32 = 0
 }
 private struct RouteParams {
     var levelStart: UInt32; var numLevel: UInt32; var numSamples: UInt32
@@ -184,28 +260,35 @@ private struct GossParams {
     var numSamples: UInt32; var treeSeed: UInt32; var otherProb: Float; var weight: Float
 }
 private struct GossFinalizeParams { var samplesPerGroup: UInt32; var numTiles: UInt32 }
-private struct QuantParams { var numSamples: UInt32 }
+private struct QuantParams { var numSamples: UInt32; var precise: UInt32 }
 private struct HistParams {
     var numSamples: UInt32; var numFeatures: UInt32; var numBins: UInt32
     var numNodes: UInt32; var samplesPerGroup: UInt32
 }
-private struct SubParams { var sliceLen: UInt32 }
+private struct FinParams {
+    var numFeatures: UInt32; var numBins: UInt32; var numNodes: UInt32; var samplesPerGroup: UInt32
+    var precise: UInt32
+}
+private struct CompactParams { var numSamples: UInt32; var numFeatures: UInt32 }
+private struct SubParams { var sliceLen: UInt32; var featStride: UInt32 }
 private struct InitParams { var rows: UInt32; var samplesPerGroup: UInt32; var numTiles: UInt32 }
 private struct DecideParams {
     var levelStart: UInt32; var numLevel: UInt32; var numFeatures: UInt32; var numBins: UInt32
     var numTiles: UInt32; var samplesPerGroup: UInt32; var isLastLevel: UInt32
     var lambda: Float; var learningRate: Float; var minSplitGain: Float; var catSmooth: Float
-    var minDataPerGroup: Float
+    var minDataPerGroup: Float; var alpha: Float; var maxDelta: Float
 }
 private struct FinalParams {
     var lastStart: UInt32; var numLast: UInt32; var lambda: Float; var learningRate: Float
+    var alpha: Float; var maxDelta: Float
 }
 private struct LWParamsHost {
     var numLeaves: UInt32; var maxDepth: UInt32; var samplesPerGroup: UInt32
     var sliceLen: UInt32; var numFeatures: UInt32; var numBins: UInt32
     var numTiles: UInt32; var numSamples: UInt32
     var lambda: Float; var learningRate: Float; var minSplitGain: Float; var catSmooth: Float
-    var minDataPerGroup: Float; var numCat: UInt32 = 0; var pad1: UInt32 = 0; var pad2: UInt32 = 0
+    var minDataPerGroup: Float; var numCat: UInt32 = 0
+    var alpha: Float; var maxDelta: Float
 }
 
 private struct LWSpecHost {
@@ -215,15 +298,15 @@ private struct LWSpecHost {
     var smallStart: UInt32 = 0; var smallCount: UInt32 = 0; var pad: UInt32 = 0
 }
 
-private struct ZeroBuiltParams {
-    var sliceLen: UInt32; var numNodes: UInt32; var samplesPerGroup: UInt32
-}
-
 private struct SplitParams {
     var numFeatures: UInt32; var numBins: UInt32; var numNodes: UInt32
     var lambda: Float; var minChildHess: Float; var minSplitGain: Float; var catSmooth: Float
     var levelStart: UInt32
-    var catL2: Float; var minDataPerGroup: Float; var maxCatThreshold: UInt32; var pad0: UInt32 = 0
+    var catL2: Float; var minDataPerGroup: Float; var maxCatThreshold: UInt32
+    var alpha: Float; var maxDelta: Float
+    var colLevels: UInt32 = 0; var treeSeed: UInt32 = 0; var byNode: Float = 1
+    var nodeFromSpec: UInt32 = 0
+    var icActive: UInt32 = 0
 }
 private struct SplitResult {
     var gain: Float; var bin: UInt32; var gl: Float; var hl: Float; var flags: UInt32
@@ -256,6 +339,32 @@ public final class MacBooster {
     public private(set) var bestIteration: Int?
     /// Validation metric per completed iteration (RMSE or logloss).
     public private(set) var evalHistory: [Float] = []
+
+    /// Custom objective: called once per tree with the current raw scores
+    /// (margins) of the training rows; it must fill `grad` and `hess`
+    /// (one value per row; hessians finite and >= 0). Replaces the built-in
+    /// gradient kernel; `params.objective` still sets the base score, label
+    /// checks and output transform. Sample weights are NOT applied to the
+    /// returned values (as in XGBoost). Single-output models only. Each
+    /// tree waits for the previous one, so the GPU pipeline does not overlap.
+    public typealias GradientCallback = (_ rawScores: UnsafePointer<Float>, _ rows: Int,
+                                         _ grad: UnsafeMutablePointer<Float>,
+                                         _ hess: UnsafeMutablePointer<Float>) throws -> Void
+    public var customObjective: GradientCallback?
+
+    /// Ranking: query group sizes of the training rows (rows of a group
+    /// contiguous, in order); nil = all rows are one group. Optional
+    /// per-group weights, as XGBoost (row weights are not accepted).
+    public var queryGroups: [Int]?
+    public var queryGroupWeights: [Float]?
+    private var trainGroupPtr: [Int] = []
+    private var validGroupPtr: [Int] = []
+
+    /// Custom validation metric on raw scores, lower is better; drives
+    /// `evalHistory` and early stopping in place of the built-in metric.
+    /// Multiclass scores arrive class-major (rows x K values, class 0 first).
+    public typealias MetricCallback = (_ rawScores: UnsafePointer<Float>, _ count: Int) throws -> Float
+    public var customMetric: (name: String, fn: MetricCallback)?
     /// Optional column names, persisted in the model file (set by callers
     /// such as the CLI so predict can map columns by name).
     public var featureNames: [String]?
@@ -276,6 +385,10 @@ public final class MacBooster {
     public var inputWidth: Int { projection?.inputWidth ?? numFeatures }
     /// Number of classes the model was trained with (1 unless multiclass).
     public internal(set) var trainedNumClasses = 1
+    /// Largest query group the GPU ranking path takes (each row binary-searches
+    /// every 2048-row sorted chunk of its group, and the top-k rows of a group
+    /// loop over all of it); larger groups use the CPU path.
+    static let rankGPUMaxGroup = 65_536
 
     let engine: MetalEngine
 
@@ -325,8 +438,18 @@ public final class MacBooster {
                 throw MacBoostError.invalidInput("tweedieVariancePower must be in (1, 2)")
             }
         }
+        guard params.regAlpha >= 0 && params.regAlpha.isFinite else {
+            throw MacBoostError.invalidInput("reg_alpha must be finite and >= 0")
+        }
+        guard params.maxDeltaStep >= 0 && params.maxDeltaStep.isFinite else {
+            throw MacBoostError.invalidInput("max_delta_step must be finite and >= 0")
+        }
         guard params.subsample > 0 && params.subsample <= 1 else {
             throw MacBoostError.invalidInput("subsample must be in (0, 1]")
+        }
+        guard params.colsampleByLevel > 0 && params.colsampleByLevel <= 1
+                && params.colsampleByNode > 0 && params.colsampleByNode <= 1 else {
+            throw MacBoostError.invalidInput("colsample_bylevel and colsample_bynode must be in (0, 1]")
         }
         guard params.featureFraction > 0 && params.featureFraction <= 1 else {
             throw MacBoostError.invalidInput("featureFraction must be in (0, 1]")
@@ -338,6 +461,12 @@ public final class MacBooster {
            !mc.allSatisfy({ (-1...1).contains($0) }) {
             throw MacBoostError.invalidInput("monotone constraints must be -1, 0 or +1")
         }
+        if let ic = params.interactionConstraints {
+            guard ic.count <= 64, ic.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0 >= 0 } }) else {
+                throw MacBoostError.invalidInput(
+                    "interactionConstraints: at most 64 non-empty groups of feature indices")
+            }
+        }
         if let nl = params.numLeaves {
             guard nl >= 2 && nl <= (1 << params.maxDepth) else {
                 throw MacBoostError.invalidInput(
@@ -346,6 +475,33 @@ public final class MacBooster {
         }
         if params.metric == .auc && params.objective != .binaryLogistic {
             throw MacBoostError.invalidInput("auc metric requires the binary objective")
+        }
+        if (params.metric == .ndcg || params.metric == .map) != params.objective.isRanking
+            && params.metric != .auto {
+            throw MacBoostError.invalidInput(
+                "ranking objectives take the ndcg or map metric, and those need a ranking objective")
+        }
+        guard params.rankTopK >= 1, (params.metricTopK ?? 1) >= 1 else {
+            throw MacBoostError.invalidInput("rankTopK and metricTopK must be >= 1")
+        }
+        if params.numTargets != 1 {
+            guard (2...128).contains(params.numTargets) else {
+                throw MacBoostError.invalidInput("numTargets must be in 1...128")
+            }
+            guard [.regression, .huber, .poisson, .tweedie, .binaryLogistic]
+                    .contains(params.objective) else {
+                throw MacBoostError.invalidInput(
+                    "multi-target supports regression, huber, poisson, tweedie and binary " +
+                    "(multi-label) objectives, not \(params.objective)")
+            }
+            guard !params.goss else {
+                throw MacBoostError.invalidInput("GOSS is not supported with multi-target yet")
+            }
+        }
+        if params.dart {
+            guard (0...1).contains(params.rateDrop), (0...1).contains(params.skipDrop) else {
+                throw MacBoostError.invalidInput("rate_drop and skip_drop must be in [0, 1]")
+            }
         }
         if params.objective == .multiclass {
             guard (3...128).contains(params.numClasses) else {
@@ -520,10 +676,28 @@ public final class MacBooster {
         guard rows > 0 && cols > 0 else {
             throw MacBoostError.invalidInput("training data is empty (rows=\(rows), cols=\(cols))")
         }
-        guard labels.count == rows else {
-            throw MacBoostError.invalidInput("labels has \(labels.count) rows, X has \(rows)")
+        let nTargets = params.objective == .multiclass ? 1 : params.numTargets
+        guard labels.count == rows * nTargets else {
+            throw MacBoostError.invalidInput(nTargets == 1
+                ? "labels has \(labels.count) rows, X has \(rows)"
+                : "labels has \(labels.count) values, expected rows x targets = \(rows * nTargets)")
         }
         try validateLabels(labels)
+        if params.objective.isRanking {
+            if weights != nil {
+                throw MacBoostError.invalidInput(
+                    "ranking takes per-group weights (queryGroupWeights), not row weights")
+            }
+            trainGroupPtr = try Ranking.groupPtr(queryGroups, rows: rows, what: "training set")
+            _ = try Ranking.weightScale(queryGroupWeights, groups: trainGroupPtr.count - 1)
+            if let v = valid {
+                validGroupPtr = try Ranking.groupPtr(v.groups, rows: v.rows, what: "validation set")
+                _ = try Ranking.weightScale(v.groupWeights, groups: validGroupPtr.count - 1)
+                try validateLabels(v.labels)
+            }
+        } else {
+            trainGroupPtr = []; validGroupPtr = []
+        }
         if let w = weights {
             guard w.count == rows else {
                 throw MacBoostError.invalidInput("weights has \(w.count) rows, X has \(rows)")
@@ -533,15 +707,27 @@ public final class MacBooster {
             }
         }
         if let v = valid {
-            guard v.featureMajor.count == v.rows * cols else {
+            guard v.binned != nil || v.featureMajor.count == v.rows * cols else {
                 throw MacBoostError.invalidInput(
                     "valid X has \(v.featureMajor.count) values, expected \(v.rows * cols) " +
                     "(same feature count as training data)")
             }
-            guard v.labels.count == v.rows else {
+            guard v.labels.count == v.rows * nTargets else {
                 throw MacBoostError.invalidInput("valid labels/rows mismatch")
             }
+            if let e = v.eras {
+                guard e.count == v.rows, e.allSatisfy({ $0 >= 0 }) else {
+                    throw MacBoostError.invalidInput("eval eras need one id >= 0 per validation row")
+                }
+                guard nTargets == 1 && params.objective != .multiclass else {
+                    throw MacBoostError.invalidInput("per-era metrics need a single-output model")
+                }
+            }
             try validateLabels(v.labels)
+        }
+        if let ic = params.interactionConstraints, ic.joined().contains(where: { $0 >= cols }) {
+            throw MacBoostError.invalidInput(
+                "interactionConstraints names a feature >= \(cols) (X has \(cols) features)")
         }
         if let mc = params.monotoneConstraints, mc.count != cols {
             throw MacBoostError.invalidInput(
@@ -573,11 +759,28 @@ public final class MacBooster {
         numFeatures = cols
         var timings = FitTimings()
         let tTotal = Clock.now()
+        engine.profiler?.reset()
 
         // The dataset (when given) dictates binning and categorical layout.
         let categorical = gpuBinned?.categorical ?? prebinned?.categorical
             ?? params.categoricalFeatures
-        let nBins = gpuBinned?.numBins ?? prebinned?.numBins ?? params.numBins
+        // Raw input: quantile edges now, so the bin count can shrink. When
+        // every (numeric) feature has <= 14 distinct edges, 16 bins give the
+        // same row groups, splits and thresholds as the requested count and
+        // enable the 4-bit histogram path. MACBOOST_BIN_AUTO=0 disables it.
+        var rawEdges: [Float]?
+        var rawXBuf: MTLBuffer?
+        var nBinsChosen = gpuBinned?.numBins ?? prebinned?.numBins ?? params.numBins
+        if gpuBinned == nil && prebinned == nil, let X {
+            // Zero-copy when the caller's matrix is page-aligned (fork).
+            let xBuf = engine.borrowOrCopy(X.base, length: rows * cols * 4)
+            rawXBuf = xBuf
+            let (e, nb) = try computeRawEdges(view: X, xBuf: xBuf, numBins: nBinsChosen,
+                                       categorical: categorical, mode: params.binMode)
+            nBinsChosen = nb
+            rawEdges = e
+        }
+        let nBins = nBinsChosen
         trainedNumBins = nBins
         trainedCategorical = categorical
         let dataBins = nBins - 1
@@ -589,7 +792,7 @@ public final class MacBooster {
         let hasCats = !categorical.isEmpty
 
         if let X { try validateCategoricals(X, rows: rows, cols: cols) }
-        if let v = valid {
+        if let v = valid, v.binned == nil {
             try v.featureMajor.withUnsafeBufferPointer { vp in
                 try validateCategoricals(
                     MatrixView(base: vp.baseAddress!, rows: v.rows, cols: cols,
@@ -603,6 +806,17 @@ public final class MacBooster {
         let catIndex = (0..<cols).filter { featFlags[$0] == 1 }.map { UInt32($0) }
         let catIndexBuf = engine.makeBuffer(catIndex.isEmpty ? [UInt32(0)] : catIndex)
         let numTiles = (cols + tileF - 1) / tileF
+        // 4-bit histogram path (fork): when every bin index fits in 4 bits,
+        // histograms read a packed copy with 16 features per 8-byte row word
+        // (half the gathered bytes, 16x16 threadgroup tables). Everything
+        // else keeps the 8-bit tiled matrix. MACBOOST_BIN4=0 disables it.
+        let bin4 = nBins <= 16 && ProcessInfo.processInfo.environment["MACBOOST_BIN4"] != "0"
+        let hTileF = bin4 ? 16 : tileF                 // features per histogram tile
+        let hTiles = (cols + hTileF - 1) / hTileF
+        let laneShift: UInt32 = bin4 ? 16 : 24
+        func histName(_ precise: Bool) -> String {
+            (bin4 ? "build_histograms4" : "build_histograms") + (precise ? "_precise" : "")
+        }
         // Grad AND hess quantisation scales are GPU-reduced per tree
         // (dynamic), so unbounded hessians (poisson/tweedie), sample
         // weights and GOSS amplification all keep full 7-bit precision.
@@ -615,7 +829,7 @@ public final class MacBooster {
         var t0 = Clock.now()
         let edges: [Float]
         let binsBuf: MTLBuffer
-        let validBinsBuf = valid.map { engine.makeBuffer(length: $0.rows * numTiles * tileF) }
+        let validBinsBuf = valid.map { $0.binned ?? engine.makeBuffer(length: $0.rows * numTiles * tileF) }
         if let gb = gpuBinned {
             edges = gb.edges
             binsBuf = gb.bins
@@ -623,8 +837,7 @@ public final class MacBooster {
             edges = ds.edges
             binsBuf = engine.makeBuffer(ds.bins)
         } else {
-            edges = Binner.computeEdges(view: X!, numBins: nBins,
-                                         categorical: categorical)
+            edges = rawEdges!
             binsBuf = engine.makeBuffer(length: rows * numTiles * tileF)
         }
         do {
@@ -632,8 +845,7 @@ public final class MacBooster {
             var needsCommit = false
             if prebinned == nil && gpuBinned == nil {
                 let edgesBuf = engine.makeBuffer(edges)
-                let xBuf = engine.makeBuffer(bytes: X!.base,
-                                             length: rows * cols * 4)
+                let xBuf = rawXBuf!
                 engine.dispatch(cb, "bin_data",
                                 buffers: [xBuf, edgesBuf, binsBuf, featFlagsBuf],
                                 params: BinParams(numSamples: UInt32(rows),
@@ -645,7 +857,7 @@ public final class MacBooster {
                                 threadgroup: MTLSize(width: tgSize, height: 1, depth: 1))
                 needsCommit = true
             }
-            if let v = valid, let vb = validBinsBuf {
+            if let v = valid, let vb = validBinsBuf, v.binned == nil {
                 let edgesBuf = engine.makeBuffer(edges)
                 let vxBuf = engine.makeBuffer(v.featureMajor)
                 engine.dispatch(cb, "bin_data",
@@ -668,13 +880,21 @@ public final class MacBooster {
 
         // --- Persistent buffers -------------------------------------------
         let ghBuf = engine.makeBuffer(length: rows * 8)          // float2 (grad, hess)
-        let ghqBuf = engine.makeBuffer(length: rows * 4)         // packed 16-bit qg | 7-bit qh
+        let ghqBuf = engine.makeBuffer(length: rows * 8)         // packed qg | qh (uint, or uint2 when precise)
         let maxGHBuf = engine.makeBuffer(length: 16)   // f32-bits atomic max |g|, max h
         let weightsBuf = weights.map { engine.makeBuffer($0) } ?? engine.makeBuffer(length: 16)
         let hasWeights: UInt32 = weights != nil ? 1 : 0
-        let K = params.objective == .multiclass ? params.numClasses : 1
+        let K = params.objective == .multiclass ? params.numClasses : params.numTargets
+        let multiclass = params.objective == .multiclass
+        if K > 1 && UInt64(rows) * UInt64(K) >= 1 << 32 {
+            throw MacBoostError.invalidInput("rows x outputs must be < 2^32")
+        }
         trainedNumClasses = K
         let predsBuf = engine.makeBuffer(length: rows * K * 4)
+        // Multiclass: all K trees of a round take their gradients from the
+        // predictions at the round's start, as XGBoost does (fork fix: each
+        // class used to see the earlier classes' trees of the same round).
+        let roundPredsBuf = multiclass ? engine.makeBuffer(length: rows * K * 4) : predsBuf
         let labelsBuf = engine.makeBuffer(labels)
         // Node-grouped sample order per level: level 0 reads the identity
         // permutation; deeper levels ping-pong between two buffers, filled by
@@ -701,12 +921,129 @@ public final class MacBooster {
             for f in 0..<cols { monotone[f] = Int8(mc[f]) }
         }
         let monotoneBuf = engine.makeBuffer(monotone)
+        // Interaction constraints: per feature, the bitmask of groups holding it.
+        var icSets = [UInt64](repeating: 0, count: cols)
+        for (j, group) in (params.interactionConstraints ?? []).enumerated() {
+            for f in group { icSets[f] |= 1 << UInt64(j) }
+        }
+        let icSetsBuf = engine.makeBuffer(icSets)
+        let icActive: UInt32 = params.interactionConstraints == nil ? 0 : 1
         let boundsBuf = engine.makeBuffer(length: totalNodes * 8)   // float2 leaf bounds
         // Leaf renewal (LightGBM RenewTreeOutput): L1 and quantile leaves are
         // recomputed as residual quantiles after the tree structure is
         // decided. Forces one sync per tree.
         let leafRenewal = params.objective == .mae || params.objective == .quantile
         let renewalQ = params.objective == .mae ? 0.5 : params.alpha
+        // Ranking gradients (fork): on the GPU (rank_* kernels) unless a
+        // query group exceeds rankGPUMaxGroup rows, or MACBOOST_RANK_CPU=1. The CPU path runs
+        // through the custom-gradient callback (Ranking.swift).
+        struct RankGPU {
+            var groupOf, gptr, sorted, sPred, sLabel, invIDCG, nRel, acc, absSum, scale, factor: MTLBuffer
+            var chunks: MTLBuffer?, cScore: MTLBuffer?, cIdx: MTLBuffer?   // large groups
+            var numChunks: Int
+            var params: RankParams
+        }
+        var rankGPU: RankGPU?
+        if params.objective.isRanking && customObjective == nil {
+            let gptr = trainGroupPtr
+            let nG = gptr.count - 1
+            let maxGroup = (0..<nG).map { gptr[$0 + 1] - gptr[$0] }.max() ?? 0
+            if maxGroup <= Self.rankGPUMaxGroup
+                && ProcessInfo.processInfo.environment["MACBOOST_RANK_CPU"] != "1" {
+                let cfg = rankConfig
+                var groupOf = [UInt32](repeating: 0, count: rows)
+                var invIDCG = [Float](repeating: 0, count: nG)
+                for g in 0..<nG {
+                    for i in gptr[g]..<gptr[g + 1] { groupOf[i] = UInt32(g) }
+                    if cfg.kind == .ndcg {
+                        let ys = labels[gptr[g]..<gptr[g + 1]].sorted(by: >)
+                        var idcg = 0.0
+                        for i in 0..<min(ys.count, cfg.topK) {
+                            idcg += Ranking.discount(i) * Ranking.gain(ys[i], cfg.expGain)
+                        }
+                        invIDCG[g] = idcg == 0 ? 0 : Float(1 / idcg)
+                    }
+                }
+                let scale = try Ranking.weightScale(queryGroupWeights, groups: nG).map { Float($0) }
+                let isMap = cfg.kind == .map
+                // Groups past 256 rows sort in 2048-row chunks (rank_chunk_sort)
+                // instead of the O(group size)-per-row count.
+                var chunks = [SIMD2<UInt32>]()
+                if maxGroup > 256 {
+                    for g in 0..<nG {
+                        var c = gptr[g]
+                        while c < gptr[g + 1] {
+                            let e = min(c + 2048, gptr[g + 1])
+                            chunks.append(SIMD2(UInt32(c), UInt32(e))); c = e
+                        }
+                    }
+                }
+                let chunked = !chunks.isEmpty
+                rankGPU = RankGPU(
+                    groupOf: engine.makeBuffer(groupOf),
+                    gptr: engine.makeBuffer(gptr.map { UInt32($0) }),
+                    sorted: engine.makeBuffer(length: rows * 4),
+                    sPred: engine.makeBuffer(length: rows * 4),
+                    sLabel: engine.makeBuffer(length: rows * 4),
+                    invIDCG: engine.makeBuffer(invIDCG),
+                    nRel: engine.makeBuffer(length: isMap ? rows * 4 : 16),
+                    acc: engine.makeBuffer(length: isMap ? rows * 4 : 16),
+                    absSum: engine.makeBuffer(length: rows * 4),
+                    scale: engine.makeBuffer(scale),
+                    factor: engine.makeBuffer(length: nG * 4),
+                    chunks: chunked ? engine.makeBuffer(chunks) : nil,
+                    cScore: chunked ? engine.makeBuffer(length: rows * 4) : nil,
+                    cIdx: chunked ? engine.makeBuffer(length: rows * 4) : nil,
+                    numChunks: chunks.count,
+                    params: RankParams(numSamples: UInt32(rows), numGroups: UInt32(nG),
+                                       topK: UInt32(min(cfg.topK, Int(UInt32.max))),
+                                       kind: cfg.kind == .pairwise ? 0 : (cfg.kind == .ndcg ? 1 : 2),
+                                       expGain: cfg.expGain ? 1 : 0,
+                                       scoreNorm: cfg.scoreNormalization ? 1 : 0,
+                                       normalization: cfg.normalization ? 1 : 0))
+            }
+        }
+        var rankGrad: GradientCallback?
+        if params.objective.isRanking && customObjective == nil && rankGPU == nil {
+            let gptr = trainGroupPtr
+            let scale = try Ranking.weightScale(queryGroupWeights, groups: gptr.count - 1)
+            let cfg = rankConfig
+            let lab = labels
+            rankGrad = { preds, _, g, h in
+                Ranking.gradients(preds: preds, labels: lab, gptr: gptr, groupScale: scale,
+                                  cfg: cfg, grad: g, hess: h)
+            }
+        }
+        let gradFn = customObjective ?? rankGrad
+        let customGrad = gradFn != nil
+        // 7-bit hessians are exact only when every row has the same hessian;
+        // anything else uses the 20-bit histogram variant (fork fix).
+        let constantHess = !customGrad && !multiclass && weights == nil && !params.goss
+            && [.regression, .mae, .huber, .quantile].contains(params.objective)
+        // Custom objectives re-decide per tree from the returned hessians.
+        var preciseHess: UInt32 = constantHess ? 0 : 1
+        var histKernel = histName(!constantHess)
+        // Level-wise split search 32 lanes per (feature, node) (fork).
+        // Opt-in (MACBOOST_SIMD_SPLITS=1, or =all for every level): the
+        // 32-lane scan sums bins in a tree order, so gains differ from the
+        // serial scan at the last float digit and near-tie splits can flip
+        // (models stop being bit-identical across bin paths). It pays only
+        // on levels with few (feature, node) pairs and >= 128 bins, where the
+        // serial kernel leaves the GPU idle: 1.7x on 20k x 20 rows.
+        let simdEnv = ProcessInfo.processInfo.environment["MACBOOST_SIMD_SPLITS"]
+        func simdSplitsAt(_ numLevel: Int) -> Bool {
+            simdEnv == "all" || (simdEnv == "1" && nBins >= 128 && cols * numLevel <= 1024)
+        }
+        if customGrad {
+            guard K == 1 else {
+                throw MacBoostError.invalidInput(
+                    "custom objectives support single-output models only (not multiclass or multi-target)")
+            }
+            guard !leafRenewal else {
+                throw MacBoostError.invalidInput(
+                    "custom objectives cannot be combined with mae/quantile leaf renewal")
+            }
+        }
         let leafIdxBuf = leafRenewal ? engine.makeBuffer(length: rows * 4) : engine.makeBuffer(length: 16)
         let boundsPtr = boundsBuf.contents().bindMemory(to: SIMD2<Float>.self, capacity: totalNodes)
         // Per-level metadata, all GPU-written (decide_splits / init_tree):
@@ -731,7 +1068,8 @@ public final class MacBooster {
                         minChildHess: params.minChildHess, minSplitGain: params.minSplitGain,
                         catSmooth: params.catSmooth, levelStart: UInt32(levelStart),
                         catL2: params.catL2, minDataPerGroup: Float(params.minDataPerGroup),
-                        maxCatThreshold: UInt32(params.maxCatThreshold))
+                        maxCatThreshold: UInt32(params.maxCatThreshold),
+                                alpha: params.regAlpha, maxDelta: params.maxDeltaStep)
         }
         let nodeSplitsBuf = engine.makeBuffer(length: totalNodes * MemoryLayout<NodeSplit>.stride)
         let leafValuesBuf = engine.makeBuffer(length: totalNodes * 4)
@@ -745,8 +1083,19 @@ public final class MacBooster {
         // buffer, so it needs K buffer sets per round in flight (2 rounds
         // without a valid set, 1 with). Single-output keeps depth 4 (1
         // with a valid set, which forces a per-tree metric sync).
-        let pipelineDepth = K > 1 ? (valid == nil ? 2 * K : K)
-                                  : (valid == nil ? 4 : 1)
+        // Async validation (fork): the round-end command buffer also copies
+        // the validation predictions into a snapshot ring, and the host
+        // scores round r from its snapshot while the GPU builds later
+        // rounds. Same metric values, same stopping round: trees built past
+        // it are dropped. DART and leaf renewal re-touch earlier trees, and
+        // leaf-wise growth syncs per split anyway: those stay synchronous; MACBOOST_ASYNC_EVAL=0 forces the sync path.
+        let asyncEval = valid != nil && !params.dart && !leafRenewal && params.numLeaves == nil
+            && ProcessInfo.processInfo.environment["MACBOOST_ASYNC_EVAL"] != "0"
+        let pipelineDepth = K > 1 ? (valid == nil || asyncEval ? 2 * K : K)
+                                  : (valid == nil || asyncEval ? 4 : 1)
+        let evalRing = pipelineDepth / K + 2
+        let evalSnaps: [MTLBuffer] = asyncEval
+            ? (0..<evalRing).map { _ in engine.makeBuffer(length: valid!.rows * K * 4) } : []
         let nodeSplitsBufs = (0..<pipelineDepth).map { _ in
             engine.makeBuffer(length: totalNodes * MemoryLayout<NodeSplit>.stride)
         }
@@ -765,12 +1114,121 @@ public final class MacBooster {
         // Per-tree feature masks (colsample_bytree and/or allowedFeatures);
         // all-ones when both are off.
         let colsampling = params.featureFraction < 1
+        // Seed mix for sampling RNGs: 0 for seed 0, so unseeded fits are unchanged.
+        var seedRng = SplitMix64(seed: params.seed)
+        let seedMix: UInt64 = params.seed == 0 ? 0 : seedRng.next()
         var maskBase = [UInt8](repeating: 1, count: cols)
         if let af = params.allowedFeatures {
             for f in 0..<cols { maskBase[f] = af.contains(f) ? 1 : 0 }
         }
         let featMaskBufs = (0..<(colsampling ? pipelineDepth : 1)).map { _ in
             engine.makeBuffer(maskBase)
+        }
+        // colsample_bylevel / colsample_bynode: per tree, levelMask[d][f] and
+        // levelList[d] = {n, feature ids} for each depth (exact-size draws
+        // from the tree's features); split search derives each node's subset
+        // from a hash. Off (colLevels = 0) leaves split search on featMask.
+        let colLevelsActive = params.colsampleByLevel < 1 || params.colsampleByNode < 1
+        let colLevelCount = colLevelsActive ? max(1, maxDepth) : 0
+        let levelMaskBufs = (0..<(colLevelsActive ? pipelineDepth : 1)).map { _ in
+            engine.makeBuffer(length: max(colLevelCount, 1) * cols)
+        }
+        let levelListBufs = (0..<(colLevelsActive ? pipelineDepth : 1)).map { _ in
+            engine.makeBuffer(length: max(colLevelCount, 1) * (cols + 1) * 4)
+        }
+        var colTreeSeed: UInt32 = 0
+        func fillLevelMasks(k: Int, t: Int, treeMask: UnsafePointer<UInt8>) {
+            var seedGen = SplitMix64(seed: 0xB7E15163 &+ UInt64(t) &* 0x9E3779B97F4A7C15 &+ seedMix)
+            colTreeSeed = UInt32(truncatingIfNeeded: seedGen.next())
+            var rng = SplitMix64(seed: seedGen.next())
+            var pool = (0..<cols).filter { treeMask[$0] != 0 }
+            let n = pool.count
+            let kL = params.colsampleByLevel < 1
+                ? max(1, Int((params.colsampleByLevel * Float(n)).rounded())) : n
+            let lm = levelMaskBufs[k].contents().bindMemory(to: UInt8.self,
+                                                            capacity: colLevelCount * cols)
+            let ll = levelListBufs[k].contents().bindMemory(to: UInt32.self,
+                                                            capacity: colLevelCount * (cols + 1))
+            for d in 0..<colLevelCount {
+                if kL < n {   // partial Fisher-Yates: uniform kL-subset per level
+                    for j in 0..<kL { pool.swapAt(j, j + Int(rng.next() % UInt64(n - j))) }
+                }
+                let row = lm + d * cols
+                row.update(repeating: 0, count: cols)
+                let list = ll + d * (cols + 1)
+                list[0] = UInt32(kL)
+                for j in 0..<kL { row[pool[j]] = 1; list[1 + j] = UInt32(pool[j]) }
+            }
+        }
+        func colP(_ sp: SplitParams, spec: Bool) -> SplitParams {
+            var q = sp
+            q.colLevels = UInt32(colLevelCount); q.treeSeed = colTreeSeed
+            q.byNode = params.colsampleByNode; q.nodeFromSpec = spec ? 1 : 0
+            q.icActive = icActive
+            return q
+        }
+        // Histogram build plan, per tree: which features get histograms (the
+        // tree's mask plus feature 0, whose histogram gives the root totals)
+        // and the list of 8-feature tiles holding them, each entry
+        // `tile | laneMask << 24`. Features outside the plan cost nothing in
+        // build, subtraction or finalize; split search already ignores them.
+        let buildMaskBufs = featMaskBufs.map { _ in engine.makeBuffer(length: cols) }
+        let tileListBufs = featMaskBufs.map { _ in engine.makeBuffer(length: hTiles * 4) }
+        let featMapBufs = featMaskBufs.map { _ in engine.makeBuffer(length: hTiles * hTileF * 4) }
+        // Compact copy: when the built features fit in clearly fewer tiles
+        // than the tiles holding them, compact_bins copies them into a dense
+        // matrix once per tree and histograms read that. Sized for the
+        // expected selected count plus ~4 sigma; a tree needing more tiles
+        // falls back to reading the full matrix.
+        let allowedCount = maskBase.reduce(0) { $0 + Int($1) }
+        let expectedSel = colsampling ? Double(params.featureFraction) * Double(allowedCount)
+                                      : Double(allowedCount)
+        let compactCap = min(hTiles,
+            Int(((expectedSel + 4 * expectedSel.squareRoot() + 1) / Double(hTileF)).rounded(.up)) + 1)
+        let compactBuf: MTLBuffer? = (colsampling || params.allowedFeatures != nil)
+            && compactCap * 4 <= hTiles * 3
+            ? engine.makeBuffer(length: rows * compactCap * 8) : nil
+        func fillBuildPlan(_ i: Int) -> (tiles: Int, compact: Bool) {
+            let mask = featMaskBufs[i].contents().bindMemory(to: UInt8.self, capacity: cols)
+            let bm = buildMaskBufs[i].contents().bindMemory(to: UInt8.self, capacity: cols)
+            let tl = tileListBufs[i].contents().bindMemory(to: UInt32.self, capacity: hTiles)
+            let fm = featMapBufs[i].contents().bindMemory(to: UInt32.self, capacity: hTiles * hTileF)
+            var n = 0
+            var selected: [UInt32] = []
+            for tile in 0..<hTiles {
+                var lanes: UInt32 = 0
+                for lane in 0..<hTileF where tile * hTileF + lane < cols {
+                    let f = tile * hTileF + lane
+                    let build = mask[f] != 0 || f == 0
+                    bm[f] = build ? 1 : 0
+                    if build { lanes |= 1 << UInt32(lane); selected.append(UInt32(f)) }
+                }
+                if lanes != 0 { tl[n] = UInt32(tile) | (lanes << laneShift); n += 1 }
+            }
+            let ct = (selected.count + hTileF - 1) / hTileF
+            if compactBuf != nil && ct <= compactCap && ct * 4 <= n * 3 {
+                for j in 0..<(ct * hTileF) { fm[j] = j < selected.count ? selected[j] : UInt32.max }
+                for c in 0..<ct {
+                    let lanes = min(hTileF, selected.count - c * hTileF)
+                    tl[c] = UInt32(c) | (UInt32((1 << lanes) - 1) << laneShift)
+                }
+                return (ct, true)
+            }
+            for j in 0..<(hTiles * hTileF) { fm[j] = j < cols ? UInt32(j) : UInt32.max }
+            return (n, false)
+        }
+        let staticPlan = colsampling ? (tiles: 0, compact: false) : fillBuildPlan(0)
+        // Packed 4-bit copy of the whole matrix, once per fit (queue order puts
+        // it after binning).
+        let bins4Buf: MTLBuffer? = bin4 ? engine.makeBuffer(length: rows * hTiles * 8) : nil
+        if let b4 = bins4Buf {
+            let ident = (0..<(hTiles * 16)).map { $0 < cols ? UInt32($0) : UInt32.max }
+            let cb = engine.queue.makeCommandBuffer()!
+            engine.dispatch(cb, "compact_bins4", buffers: [binsBuf, b4, engine.makeBuffer(ident)],
+                            params: CompactParams(numSamples: UInt32(rows), numFeatures: UInt32(cols)),
+                            grid: MTLSize(width: rows, height: hTiles, depth: 1),
+                            threadgroup: MTLSize(width: tgSize, height: 1, depth: 1))
+            cb.commit()
         }
         // --- Leaf-wise growth buffers (nil numLeaves keeps level-wise) -----
         let leafWise = params.numLeaves != nil
@@ -784,6 +1242,15 @@ public final class MacBooster {
                 "leaf-wise histogram pool would need \(histPoolBuf.length >> 20) MB; " +
                 "reduce numLeaves, max_bin or feature count")
         }
+        // Exact integer accumulators for nodes spanning several threadgroups
+        // (5 words per (node, feature, bin)); finalize_histograms converts
+        // and re-zeroes them, so they are zeroed only once here.
+        if rows >= 1 << 28 {     // accumulator low words wrap beyond 2^16 groups per node
+            throw MacBoostError.invalidInput("at most \((1 << 28) - 1) training rows are supported")
+        }
+        let accNodes = leafWise ? 1 : max(1, maxBuildNodes)
+        let accBuf = engine.makeBuffer(length: accNodes * cols * nBins * 5 * 4)
+        memset(accBuf.contents(), 0, accBuf.length)
         let maxPartGroups = (rows + samplesPerGroup - 1) / samplesPerGroup
         let groupLeftBuf = engine.makeBuffer(length: max(16, maxPartGroups * 4))
         let partTotalsBuf = engine.makeBuffer(length: 16)
@@ -854,78 +1321,88 @@ public final class MacBooster {
         }
 
         // --- Base score ----------------------------------------------------
-        func weightedMean() -> Float {
-            guard let w = weights else {
-                var m: Float = 0
-                vDSP_meanv(labels, 1, &m, vDSP_Length(rows))
-                return m
+        // Per objective on one label vector; multi-target runs it per target.
+        func singleBase(_ labels: [Float]) throws -> Float {
+            var baseScore: Float = 0
+            func weightedMean() -> Float {
+                guard let w = weights else {
+                    var m: Float = 0
+                    vDSP_meanv(labels, 1, &m, vDSP_Length(rows))
+                    return m
+                }
+                var num: Float = 0, den: Float = 0
+                vDSP_dotpr(labels, 1, w, 1, &num, vDSP_Length(rows))
+                vDSP_sve(w, 1, &den, vDSP_Length(rows))
+                return den > 0 ? num / den : 0
             }
-            var num: Float = 0, den: Float = 0
-            vDSP_dotpr(labels, 1, w, 1, &num, vDSP_Length(rows))
-            vDSP_sve(w, 1, &den, vDSP_Length(rows))
-            return den > 0 ? num / den : 0
-        }
-        func subsampleQuantile(_ q: Float) -> Float {
-            let step = max(1, rows / 200_000)
-            var sample = [Float]()
-            var i = 0
-            while i < rows { sample.append(labels[i]); i += step }
-            sample.sort()
-            let idx = min(sample.count - 1, Int(Float(sample.count) * q))
-            return sample[idx]
-        }
-        switch params.objective {
-        case .regression, .huber:
-            baseScore = weightedMean()
-        case .mae:
-            baseScore = subsampleQuantile(0.5)
-        case .quantile:
-            baseScore = subsampleQuantile(params.alpha)
-        case .binaryLogistic:
-            // Weighted positive rate including scale_pos_weight; fast vDSP
-            // path for the common unweighted case.
-            let p: Float
-            if weights == nil && params.scalePosWeight == 1 {
-                var mean: Float = 0
-                vDSP_meanv(labels, 1, &mean, vDSP_Length(rows))
-                p = min(max(mean, 1e-6), 1 - 1e-6)
-            } else {
-                var pos: Double = 0, tot: Double = 0
-                let spw = Double(params.scalePosWeight)
-                labels.withUnsafeBufferPointer { lp in
-                    if let w = weights {
-                        w.withUnsafeBufferPointer { wp in
+            func subsampleQuantile(_ q: Float) -> Float {
+                let step = max(1, rows / 200_000)
+                var sample = [Float]()
+                var i = 0
+                while i < rows { sample.append(labels[i]); i += step }
+                sample.sort()
+                let idx = min(sample.count - 1, Int(Float(sample.count) * q))
+                return sample[idx]
+            }
+            switch params.objective {
+            case .regression, .huber:
+                baseScore = weightedMean()
+            case .mae:
+                baseScore = subsampleQuantile(0.5)
+            case .quantile:
+                baseScore = subsampleQuantile(params.alpha)
+            case .binaryLogistic:
+                // Weighted positive rate including scale_pos_weight; fast vDSP
+                // path for the common unweighted case.
+                let p: Float
+                if weights == nil && params.scalePosWeight == 1 {
+                    var mean: Float = 0
+                    vDSP_meanv(labels, 1, &mean, vDSP_Length(rows))
+                    p = min(max(mean, 1e-6), 1 - 1e-6)
+                } else {
+                    var pos: Double = 0, tot: Double = 0
+                    let spw = Double(params.scalePosWeight)
+                    labels.withUnsafeBufferPointer { lp in
+                        if let w = weights {
+                            w.withUnsafeBufferPointer { wp in
+                                for i in 0..<rows {
+                                    let wi = Double(wp[i])
+                                    if lp[i] > 0.5 { pos += wi * spw; tot += wi * spw }
+                                    else { tot += wi }
+                                }
+                            }
+                        } else {
                             for i in 0..<rows {
-                                let wi = Double(wp[i])
-                                if lp[i] > 0.5 { pos += wi * spw; tot += wi * spw }
-                                else { tot += wi }
+                                if lp[i] > 0.5 { pos += spw; tot += spw } else { tot += 1 }
                             }
                         }
-                    } else {
-                        for i in 0..<rows {
-                            if lp[i] > 0.5 { pos += spw; tot += spw } else { tot += 1 }
-                        }
                     }
+                    p = min(max(Float(pos / max(tot, 1e-12)), 1e-6), 1 - 1e-6)
                 }
-                p = min(max(Float(pos / max(tot, 1e-12)), 1e-6), 1 - 1e-6)
+                baseScore = log(p / (1 - p))
+            case .poisson, .tweedie:
+                let m = weightedMean()
+                guard m > 0 else {
+                    throw MacBoostError.invalidInput(
+                        "\(params.objective) requires a positive label mean")
+                }
+                baseScore = log(m)
+            case .multiclass, .rankPairwise, .rankNDCG, .rankMAP:
+                baseScore = 0
             }
-            baseScore = log(p / (1 - p))
-        case .poisson, .tweedie:
-            let m = weightedMean()
-            guard m > 0 else {
-                throw MacBoostError.invalidInput(
-                    "\(params.objective) requires a positive label mean")
-            }
-            baseScore = log(m)
-        case .multiclass:
-            baseScore = 0
+            return baseScore
         }
-        if K > 1 {
+        if multiclass {
             var counts = [Double](repeating: 1, count: K)   // +1 smoothing
             for i in 0..<rows { counts[Int(labels[i])] += Double(weights?[i] ?? 1) }
             let total = counts.reduce(0, +)
             baseScores = counts.map { Float(log($0 / total)) }
+            baseScore = 0
+        } else if K > 1 {
+            baseScores = try (0..<K).map { try singleBase(Array(labels[($0 * rows)..<(($0 + 1) * rows)])) }
+            baseScore = baseScores[0]
         } else {
+            baseScore = try singleBase(labels)
             baseScores = [baseScore]
         }
         if let im = initModel, let X {
@@ -960,6 +1437,37 @@ public final class MacBooster {
 
         let rowGrid = MTLSize(width: rows, height: 1, depth: 1)
         let tg1D = MTLSize(width: tgSize, height: 1, depth: 1)
+        func encodeRankGradients(_ e: ComputeEncoding, _ rk: RankGPU) {
+            let groupGrid = MTLSize(width: Int(rk.params.numGroups), height: 1, depth: 1)
+            if let chunks = rk.chunks, let cScore = rk.cScore, let cIdx = rk.cIdx {
+                e.dispatch("rank_chunk_sort", buffers: [predsBuf, chunks, cScore, cIdx],
+                           params: rk.params,
+                           grid: MTLSize(width: rk.numChunks, height: 1, depth: 1),
+                           threadgroup: MTLSize(width: 512, height: 1, depth: 1),
+                           threadgroupGrid: true)
+                e.dispatch("rank_from_chunks",
+                           buffers: [predsBuf, labelsBuf, rk.groupOf, rk.gptr, cScore, cIdx,
+                                     rk.sorted, rk.sPred, rk.sLabel],
+                           params: rk.params, grid: rowGrid, threadgroup: tg1D)
+            } else {
+                e.dispatch("rank_order",
+                           buffers: [predsBuf, labelsBuf, rk.groupOf, rk.gptr,
+                                     rk.sorted, rk.sPred, rk.sLabel],
+                           params: rk.params, grid: rowGrid, threadgroup: tg1D)
+            }
+            if rk.params.kind == 2 {
+                e.dispatch("rank_map_prefix", buffers: [rk.sLabel, rk.gptr, rk.nRel, rk.acc],
+                           params: rk.params, grid: groupGrid, threadgroup: tg1D)
+            }
+            e.dispatch("rank_lambdas",
+                       buffers: [rk.sPred, rk.sLabel, rk.groupOf, rk.gptr, rk.sorted, rk.invIDCG,
+                                 rk.nRel, rk.acc, ghBuf, rk.absSum],
+                       params: rk.params, grid: rowGrid, threadgroup: tg1D)
+            e.dispatch("rank_group_factor", buffers: [rk.absSum, rk.gptr, rk.scale, rk.factor],
+                       params: rk.params, grid: groupGrid, threadgroup: tg1D)
+            e.dispatch("rank_apply", buffers: [ghBuf, rk.groupOf, rk.factor, maxGHBuf],
+                       params: rk.params, grid: rowGrid, threadgroup: tg1D)
+        }
 
         // Identity permutation for level 0 (built once, read-only afterwards).
         do {
@@ -982,6 +1490,16 @@ public final class MacBooster {
         // In-flight trees: committed command buffers whose structures the
         // host has not read back yet.
         var pending: [(index: Int, cb: MTLCommandBuffer)] = []
+        // Async validation: rounds whose snapshot the host has not scored.
+        var pendingEvals: [(round: Int, cb: MTLCommandBuffer)] = []
+        // DART state, per tree of this fit (j = trees index - initTreeCount):
+        // XGBoost's weight_drop, and GPU copies of each tree's splits and
+        // category masks for re-evaluating it on the binned rows.
+        let dart = params.dart
+        var dartRng = SplitMix64(seed: params.seed ^ 0x4441_5254)    // "DART"
+        var dartWeights = [Float]()
+        var dartSplits = [MTLBuffer](), dartCats = [MTLBuffer]()
+        var dartDrop = [Int]()
         func drainPending(keep: Int) {
             while pending.count > keep {
                 let (idx, pcb) = pending.removeFirst()
@@ -1026,7 +1544,65 @@ public final class MacBooster {
                     }
                 }
                 trees.append(tree)
+                if dart {
+                    dartSplits.append(engine.makeBuffer(
+                        bytes: nsPtr, length: totalNodes * MemoryLayout<NodeSplit>.stride))
+                    dartCats.append(engine.makeBuffer(bytes: cmPtr, length: totalNodes * 32))
+                }
             }
+        }
+        // DART: drop set for this round (XGBoost Dart::DropTrees).
+        func dartSelect() -> [Int] {
+            func runif() -> Double { Double(dartRng.next() >> 11) * 0x1p-53 }
+            let n = dartWeights.count
+            guard n > 0 else { return [] }
+            if params.skipDrop > 0 && runif() < Double(params.skipDrop) { return [] }
+            var drop = [Int]()
+            if params.dartWeightedSampling {
+                let sum = dartWeights.reduce(Float(0), +)
+                for i in 0..<n where runif() < Double(params.rateDrop * Float(n) * dartWeights[i] / sum) {
+                    drop.append(i)
+                }
+                if params.oneDrop && drop.isEmpty {
+                    var u = runif() * Double(sum), i = 0
+                    while i < n - 1 && u >= Double(dartWeights[i]) { u -= Double(dartWeights[i]); i += 1 }
+                    drop.append(i)
+                }
+            } else {
+                for i in 0..<n where runif() < Double(params.rateDrop) { drop.append(i) }
+                if params.oneDrop && drop.isEmpty { drop.append(Int(dartRng.next() % UInt64(n))) }
+            }
+            return drop
+        }
+        // preds += sum of mul x tree j over the training rows (and, with
+        // validMul, the validation rows), for fit trees j; waits.
+        func dartAdd(_ terms: [(j: Int, mul: Float, validMul: Float)]) {
+            guard !terms.isEmpty else { return }
+            let cb = engine.queue.makeCommandBuffer()!
+            let e = engine.beginCompute(cb)
+            for (j, mul, vmul) in terms {
+                let leaf = trees[initTreeCount + j].leaf
+                let c = j % K
+                if mul != 0 {
+                    e.dispatch("predict_tree_binned",
+                               buffers: [binsBuf, predsBuf, dartSplits[j],
+                                         engine.makeBuffer(leaf.map { $0 * mul }), dartCats[j]],
+                               params: PredictParams(numSamples: UInt32(rows), maxDepth: UInt32(maxDepth),
+                                                     numBins: UInt32(nBins), predOffset: UInt32(c * rows)),
+                               grid: rowGrid, threadgroup: tg1D)
+                }
+                if vmul != 0, let v = valid, let vb = validBinsBuf, let vp = validPredsBuf {
+                    e.dispatch("predict_tree_binned",
+                               buffers: [vb, vp, dartSplits[j],
+                                         engine.makeBuffer(leaf.map { $0 * vmul }), dartCats[j]],
+                               params: PredictParams(numSamples: UInt32(v.rows), maxDepth: UInt32(maxDepth),
+                                                     numBins: UInt32(nBins), predOffset: UInt32(c * v.rows)),
+                               grid: MTLSize(width: v.rows, height: 1, depth: 1), threadgroup: tg1D)
+                }
+            }
+            e.end()
+            cb.commit()
+            cb.waitUntilCompleted()
         }
 
         // --- Leaf-wise (best-first) growth: device-driven -------------------
@@ -1045,14 +1621,15 @@ public final class MacBooster {
         // leaf values diverged. The fused leaf_step zeroes the child slot
         // itself when a segment spans several build groups.
         let lwSpg = samplesPerGroup
-        let lwParams = LWParamsHost(
+        let lwParamsBase = LWParamsHost(
             numLeaves: UInt32(numLeaves), maxDepth: UInt32(maxDepth),
             samplesPerGroup: UInt32(lwSpg), sliceLen: UInt32(sliceLen),
             numFeatures: UInt32(cols), numBins: UInt32(nBins),
-            numTiles: UInt32(numTiles), numSamples: UInt32(rows),
+            numTiles: UInt32(hTiles), numSamples: UInt32(rows),
             lambda: lambda, learningRate: lr,
             minSplitGain: params.minSplitGain, catSmooth: params.catSmooth,
-            minDataPerGroup: Float(params.minDataPerGroup), numCat: UInt32(catIndex.count))
+            minDataPerGroup: Float(params.minDataPerGroup), numCat: UInt32(catIndex.count),
+                                alpha: params.regAlpha, maxDelta: params.maxDeltaStep)
         let maxSegGroups = (rows + lwSpg - 1) / lwSpg
         func growLeafWiseTree(t: Int, classIdx: Int) throws {
             gossActive = params.goss && t >= gossWarmup
@@ -1067,9 +1644,11 @@ public final class MacBooster {
             let gainsBuf = gainsBufs[k]
             let coverBuf = coverBufs[k]
             let featMaskBuf = featMaskBufs[colsampling ? k : 0]
+            let levelMaskBuf = levelMaskBufs[colLevelsActive ? k : 0]
+            let levelListBuf = levelListBufs[colLevelsActive ? k : 0]
             if colsampling {
                 let maskPtr = featMaskBuf.contents().bindMemory(to: UInt8.self, capacity: cols)
-                var rng = SplitMix64(seed: 0xC0150001 &+ UInt64(t) &* 0x9E3779B97F4A7C15)
+                var rng = SplitMix64(seed: 0xC0150001 &+ UInt64(t) &* 0x9E3779B97F4A7C15 &+ seedMix)
                 var any = false
                 for f in 0..<cols {
                     let keep: UInt8 = maskBase[f] == 1
@@ -1082,6 +1661,21 @@ public final class MacBooster {
                     maskPtr[candidates[Int(rng.next() % UInt64(candidates.count))]] = 1
                 }
             }
+            if colLevelsActive {
+                if colsampling {
+                    fillLevelMasks(k: k, t: t, treeMask: featMaskBuf.contents().bindMemory(to: UInt8.self, capacity: cols))
+                } else {
+                    maskBase.withUnsafeBufferPointer { fillLevelMasks(k: k, t: t, treeMask: $0.baseAddress!) }
+                }
+            }
+            let planIdx = colsampling ? k : 0
+            let plan = colsampling ? fillBuildPlan(k) : staticPlan
+            let activeTiles = plan.tiles
+            let tileListBuf = tileListBufs[planIdx], buildMaskBuf = buildMaskBufs[planIdx]
+            let featMapBuf = featMapBufs[planIdx]
+            let histBinsBuf = plan.compact ? compactBuf! : (bins4Buf ?? binsBuf)
+            var lwParams = lwParamsBase
+            lwParams.numTiles = UInt32(activeTiles)
             if !samplingActive {
                 leafSegCountBuf.contents()
                     .bindMemory(to: UInt32.self, capacity: 1)[0] = UInt32(rows)
@@ -1090,16 +1684,29 @@ public final class MacBooster {
 
             let cb = engine.queue.makeCommandBuffer()!
             var e = engine.beginCompute(cb)
-            e.zero(maxGHBuf, length: 8)
-            if K > 1 {
+            if plan.compact {
+                e.dispatch(bin4 ? "compact_bins4" : "compact_bins", buffers: [binsBuf, compactBuf!, featMapBuf],
+                           params: CompactParams(numSamples: UInt32(rows), numFeatures: UInt32(cols)),
+                           grid: MTLSize(width: rows, height: activeTiles, depth: 1),
+                           threadgroup: tg1D)
+            }
+            if !customGrad { e.zero(maxGHBuf, length: 8) }
+            if multiclass {
+                if classIdx == 0 {
+                    e.dispatch("copy_floats", buffers: [predsBuf, roundPredsBuf],
+                               params: UInt32(rows * K),
+                               grid: MTLSize(width: rows * K, height: 1, depth: 1), threadgroup: tg1D)
+                }
                 e.dispatch("compute_gradients_multiclass",
-                           buffers: [predsBuf, labelsBuf, weightsBuf, ghBuf, maxGHBuf],
+                           buffers: [roundPredsBuf, labelsBuf, weightsBuf, ghBuf, maxGHBuf],
                            params: GradMCParams(numSamples: UInt32(rows),
                                                 numClasses: UInt32(K),
                                                 classIndex: UInt32(classIdx),
                                                 hasWeights: hasWeights),
                            grid: rowGrid, threadgroup: tg1D)
-            } else {
+            } else if let rk = rankGPU {
+                encodeRankGradients(e, rk)
+            } else if !customGrad {
                 let aux: Float
                 switch params.objective {
                 case .binaryLogistic: aux = params.scalePosWeight
@@ -1111,7 +1718,8 @@ public final class MacBooster {
                            params: GradParams(numSamples: UInt32(rows),
                                               objective: params.objective.rawValue,
                                               alpha: params.alpha, aux: aux,
-                                              hasWeights: hasWeights),
+                                              hasWeights: hasWeights,
+                                              offset: UInt32(classIdx * rows)),
                            grid: rowGrid, threadgroup: tg1D)
             }
             if samplingActive {
@@ -1141,14 +1749,14 @@ public final class MacBooster {
                            buffers: [ghBuf, gossThresholdBuf, orderBBuf,
                                      gossCursorBuf, maxWGHBuf],
                            params: GossParams(numSamples: UInt32(rows),
-                                              treeSeed: UInt32(t / K &+ 1),
+                                              treeSeed: UInt32(t / K &+ 1) ^ UInt32(truncatingIfNeeded: seedMix),
                                               otherProb: otherProb,
                                               weight: gossActive ? gossWeight : 1),
                            grid: rowGrid, threadgroup: tg1D)
             }
             e.dispatch("quantize_gradients",
                        buffers: [ghBuf, activeMax, ghqBuf],
-                       params: QuantParams(numSamples: UInt32(rows)),
+                       params: QuantParams(numSamples: UInt32(rows), precise: preciseHess),
                        grid: rowGrid, threadgroup: tg1D)
             if !samplingActive {
                 e.dispatch("iota", buffers: [orderABuf], params: UInt32(rows),
@@ -1169,23 +1777,29 @@ public final class MacBooster {
                        params: UInt32(totalNodes),
                        grid: MTLSize(width: totalNodes, height: 1, depth: 1),
                        threadgroup: tg1D)
-            if rows > lwSpg {
-                e.zero(histPoolBuf, length: sliceLen * 4)      // root slot 0
-            }
-            e.dispatch("build_histograms",
-                       buffers: [binsBuf, ghqBuf, orderABuf,
+            e.dispatch(histKernel,
+                       buffers: [histBinsBuf, ghqBuf, orderABuf,
                                  leafSegStartBuf, leafSegCountBuf,
-                                 histPoolBuf, activeMax, nodeSlotIdentBuf],
+                                 histPoolBuf, activeMax, nodeSlotIdentBuf, accBuf, tileListBuf,
+                                 featMapBuf],
                        params: HistParams(numSamples: UInt32(rows),
                                           numFeatures: UInt32(cols),
                                           numBins: UInt32(nBins), numNodes: 1,
                                           samplesPerGroup: UInt32(lwSpg)),
-                       grid: MTLSize(width: maxSegGroups, height: numTiles, depth: 1),
+                       grid: MTLSize(width: maxSegGroups, height: activeTiles, depth: 1),
                        threadgroup: tg1D, threadgroupGrid: true)
+            e.dispatch("finalize_histograms",
+                       buffers: [leafSegCountBuf, nodeSlotIdentBuf, accBuf,
+                                 histPoolBuf, activeMax, buildMaskBuf],
+                       params: FinParams(numFeatures: UInt32(cols), numBins: UInt32(nBins),
+                                         numNodes: 1, samplesPerGroup: UInt32(lwSpg), precise: preciseHess),
+                       grid: MTLSize(width: cols * nBins, height: 1, depth: 1),
+                       threadgroup: tg1D)
             e.dispatch("find_splits",
                        buffers: [histPoolBuf, featFlagsBuf, featMaskBuf,
-                                 monotoneBuf, splitResBuf, statsBuf, nodeSlotIdentBuf],
-                       params: SplitParams(numFeatures: UInt32(cols),
+                                 monotoneBuf, splitResBuf, statsBuf, nodeSlotIdentBuf, levelMaskBuf, levelListBuf, levelListBuf,
+                                 nodeSplitsBuf, icSetsBuf],
+                       params: colP(SplitParams(numFeatures: UInt32(cols),
                                            numBins: UInt32(nBins), numNodes: 1,
                                            lambda: lambda,
                                            minChildHess: params.minChildHess,
@@ -1194,14 +1808,16 @@ public final class MacBooster {
                                            levelStart: 0,
                                            catL2: params.catL2,
                                            minDataPerGroup: Float(params.minDataPerGroup),
-                                           maxCatThreshold: UInt32(params.maxCatThreshold)),
+                                           maxCatThreshold: UInt32(params.maxCatThreshold),
+                                alpha: params.regAlpha, maxDelta: params.maxDeltaStep), spec: false),
                        grid: MTLSize(width: cols, height: 1, depth: 1),
                        threadgroup: tg1D)
             if !catIndex.isEmpty {
                 e.dispatch("find_splits_cat",
                            buffers: [histPoolBuf, catIndexBuf, featMaskBuf, splitResBuf,
-                                     statsBuf, nodeSlotIdentBuf, splitMaskBuf],
-                           params: splitParams(numNodes: 1, levelStart: 0),
+                                     statsBuf, nodeSlotIdentBuf, splitMaskBuf, levelMaskBuf, levelListBuf, levelListBuf,
+                                 nodeSplitsBuf, icSetsBuf],
+                           params: colP(splitParams(numNodes: 1, levelStart: 0), spec: false),
                            grid: MTLSize(width: catIndex.count, height: 1, depth: 1),
                            threadgroup: tg1D, threadgroupGrid: true)
             }
@@ -1228,24 +1844,34 @@ public final class MacBooster {
                                params: lwParams,
                                grid: MTLSize(width: 1, height: 1, depth: 1),
                                threadgroup: tg1D, threadgroupGrid: true)
-                    engine.dispatchIndirect(cb, "build_histograms",
-                               buffers: [binsBuf, ghqBuf, orderABuf,
+                    engine.dispatchIndirect(cb, histKernel,
+                               buffers: [histBinsBuf, ghqBuf, orderABuf,
                                          lwSegIOBuf, lwSegIOBuf,
-                                         histPoolBuf, activeMax, lwSlotMapBuf],
+                                         histPoolBuf, activeMax, lwSlotMapBuf, accBuf, tileListBuf,
+                                         featMapBuf],
                                params: HistParams(numSamples: UInt32(rows),
                                                   numFeatures: UInt32(cols),
                                                   numBins: UInt32(nBins), numNodes: 1,
                                                   samplesPerGroup: UInt32(lwSpg)),
                                indirect: lwArgsBuild, threadgroup: tg1D,
-                               offsets: [0, 0, 0, 0, 4, 0, 0, 0])
+                               offsets: [0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0])
+                    engine.dispatch(cb, "finalize_histograms",
+                               buffers: [lwSegIOBuf, lwSlotMapBuf, accBuf,
+                                         histPoolBuf, activeMax, buildMaskBuf],
+                               params: FinParams(numFeatures: UInt32(cols),
+                                                 numBins: UInt32(nBins), numNodes: 1,
+                                                 samplesPerGroup: UInt32(lwSpg), precise: preciseHess),
+                               grid: MTLSize(width: cols * nBins, height: 1, depth: 1),
+                               threadgroup: tg1D, offsets: [4, 0, 0, 0, 0, 0])
                     engine.dispatchIndirect(cb, "subtract_slot",
-                               buffers: [histPoolBuf, lwSpecBuf],
+                               buffers: [histPoolBuf, lwSpecBuf, buildMaskBuf],
                                params: lwParams,
                                indirect: lwArgsSub, threadgroup: tg1D)
                     engine.dispatchIndirect(cb, "find_splits",
                                buffers: [histPoolBuf, featFlagsBuf, featMaskBuf,
-                                         monotoneBuf, splitResBuf, statsBuf, lwSlotMapBuf],
-                               params: SplitParams(numFeatures: UInt32(cols),
+                                         monotoneBuf, splitResBuf, statsBuf, lwSlotMapBuf, levelMaskBuf, levelListBuf, lwSpecBuf,
+                                 nodeSplitsBuf, icSetsBuf],
+                               params: colP(SplitParams(numFeatures: UInt32(cols),
                                                    numBins: UInt32(nBins), numNodes: 2,
                                                    lambda: lambda,
                                                    minChildHess: params.minChildHess,
@@ -1254,13 +1880,15 @@ public final class MacBooster {
                                                    levelStart: 1,
                                                    catL2: params.catL2,
                                                    minDataPerGroup: Float(params.minDataPerGroup),
-                                                   maxCatThreshold: UInt32(params.maxCatThreshold)),
+                                                   maxCatThreshold: UInt32(params.maxCatThreshold),
+                                alpha: params.regAlpha, maxDelta: params.maxDeltaStep), spec: true),
                                indirect: lwArgsFind, threadgroup: tg1D)
                     if !catIndex.isEmpty {
                         engine.dispatchIndirect(cb, "find_splits_cat",
                                    buffers: [histPoolBuf, catIndexBuf, featMaskBuf, splitResBuf,
-                                             statsBuf, lwSlotMapBuf, splitMaskBuf],
-                                   params: splitParams(numNodes: 2, levelStart: 1),
+                                             statsBuf, lwSlotMapBuf, splitMaskBuf, levelMaskBuf, levelListBuf, lwSpecBuf,
+                                 nodeSplitsBuf, icSetsBuf],
+                                   params: colP(splitParams(numNodes: 2, levelStart: 1), spec: true),
                                    indirect: lwArgsFindCat, threadgroup: tg1D)
                     }
                     continue
@@ -1295,33 +1923,36 @@ public final class MacBooster {
                            buffers: [orderBBuf, orderABuf, lwSpecBuf],
                            params: UInt32(0),
                            grid: rowGrid, threadgroup: tg1D)
-                if rows > lwSpg {
-                    engine.dispatch(cb, "zero_slot",
-                               buffers: [histPoolBuf, lwSpecBuf],
-                               params: lwParams,
-                               grid: MTLSize(width: sliceLen, height: 1, depth: 1),
-                               threadgroup: tg1D)
-                }
-                engine.dispatch(cb, "build_histograms",
-                           buffers: [binsBuf, ghqBuf, orderABuf,
+                engine.dispatch(cb, histKernel,
+                           buffers: [histBinsBuf, ghqBuf, orderABuf,
                                      lwSegIOBuf, lwSegIOBuf,
-                                     histPoolBuf, activeMax, lwSlotMapBuf],
+                                     histPoolBuf, activeMax, lwSlotMapBuf, accBuf, tileListBuf,
+                                     featMapBuf],
                            params: HistParams(numSamples: UInt32(rows),
                                               numFeatures: UInt32(cols),
                                               numBins: UInt32(nBins), numNodes: 1,
                                               samplesPerGroup: UInt32(lwSpg)),
-                           grid: MTLSize(width: maxSegGroups, height: numTiles, depth: 1),
+                           grid: MTLSize(width: maxSegGroups, height: activeTiles, depth: 1),
                            threadgroup: tg1D, threadgroupGrid: true,
-                           offsets: [0, 0, 0, 0, 4, 0, 0, 0])
+                           offsets: [0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0])
+                engine.dispatch(cb, "finalize_histograms",
+                           buffers: [lwSegIOBuf, lwSlotMapBuf, accBuf,
+                                     histPoolBuf, activeMax, buildMaskBuf],
+                           params: FinParams(numFeatures: UInt32(cols),
+                                             numBins: UInt32(nBins), numNodes: 1,
+                                             samplesPerGroup: UInt32(lwSpg), precise: preciseHess),
+                           grid: MTLSize(width: cols * nBins, height: 1, depth: 1),
+                           threadgroup: tg1D, offsets: [4, 0, 0, 0, 0, 0])
                 engine.dispatch(cb, "subtract_slot",
-                           buffers: [histPoolBuf, lwSpecBuf],
+                           buffers: [histPoolBuf, lwSpecBuf, buildMaskBuf],
                            params: lwParams,
                            grid: MTLSize(width: sliceLen, height: 1, depth: 1),
                            threadgroup: tg1D)
                 engine.dispatch(cb, "find_splits",
                            buffers: [histPoolBuf, featFlagsBuf, featMaskBuf,
-                                     monotoneBuf, splitResBuf, statsBuf, lwSlotMapBuf],
-                           params: SplitParams(numFeatures: UInt32(cols),
+                                     monotoneBuf, splitResBuf, statsBuf, lwSlotMapBuf, levelMaskBuf, levelListBuf, lwSpecBuf,
+                                 nodeSplitsBuf, icSetsBuf],
+                           params: colP(SplitParams(numFeatures: UInt32(cols),
                                                numBins: UInt32(nBins), numNodes: 2,
                                                lambda: lambda,
                                                minChildHess: params.minChildHess,
@@ -1330,14 +1961,16 @@ public final class MacBooster {
                                                levelStart: 0,
                                                catL2: params.catL2,
                                                minDataPerGroup: Float(params.minDataPerGroup),
-                                               maxCatThreshold: UInt32(params.maxCatThreshold)),
+                                               maxCatThreshold: UInt32(params.maxCatThreshold),
+                                alpha: params.regAlpha, maxDelta: params.maxDeltaStep), spec: true),
                            grid: MTLSize(width: cols, height: 2, depth: 1),
                            threadgroup: tg1D)
                 if !catIndex.isEmpty {
                     engine.dispatch(cb, "find_splits_cat",
                                buffers: [histPoolBuf, catIndexBuf, featMaskBuf, splitResBuf,
-                                         statsBuf, lwSlotMapBuf, splitMaskBuf],
-                               params: splitParams(numNodes: 2, levelStart: 0),
+                                         statsBuf, lwSlotMapBuf, splitMaskBuf, levelMaskBuf, levelListBuf, lwSpecBuf,
+                                 nodeSplitsBuf, icSetsBuf],
+                               params: colP(splitParams(numNodes: 2, levelStart: 0), spec: true),
                                grid: MTLSize(width: catIndex.count, height: 2, depth: 1),
                                threadgroup: tg1D, threadgroupGrid: true)
                 }
@@ -1435,8 +2068,54 @@ public final class MacBooster {
 
         var roundCB: MTLCommandBuffer?
         var roundTreeIds: [Int] = []
+        // Custom objective: finish every queued tree (so the running scores
+        // are current), call the user's function, upload (grad, hess) and
+        // their maxima, which quantize_gradients and GOSS read.
+        var customG = customGrad ? [Float](repeating: 0, count: rows) : []
+        var customH = customGrad ? [Float](repeating: 0, count: rows) : []
+        func applyCustomGradients() throws {
+            guard let fn = gradFn else { return }
+            try customG.withUnsafeMutableBufferPointer { g in
+                try customH.withUnsafeMutableBufferPointer { h in
+                    try fn(UnsafePointer(predsPtr), rows, g.baseAddress!, h.baseAddress!)
+                }
+            }
+            let gh = ghBuf.contents().bindMemory(to: Float.self, capacity: rows * 2)
+            var mg: Float = 0, mh: Float = 0, minH = Float.infinity
+            for i in 0..<rows {
+                let g = customG[i], h = customH[i]
+                guard g.isFinite && h.isFinite && h >= 0 else {
+                    throw MacBoostError.invalidInput(
+                        "custom objective returned grad=\(g), hess=\(h) at row \(i); " +
+                        "gradients must be finite and hessians finite and >= 0")
+                }
+                gh[2 * i] = g; gh[2 * i + 1] = h
+                mg = max(mg, abs(g)); mh = max(mh, h); minH = min(minH, h)
+            }
+            // GOSS later reweights rows on the GPU, so hessians vary anyway.
+            let constant = minH == mh && !params.goss
+            preciseHess = constant ? 0 : 1
+            histKernel = histName(!constant)
+            let mx = maxGHBuf.contents().bindMemory(to: UInt32.self, capacity: 2)
+            mx[0] = mg.bitPattern; mx[1] = mh.bitPattern
+        }
+
         for t in 0..<totalTrees {
             let classIdx = t % K
+            if dart && classIdx == 0 {
+                // Gradients this round see the model without the dropped trees.
+                t0 = Clock.now()
+                drainPending(keep: 0)
+                dartDrop = dartSelect()
+                dartAdd(dartDrop.map { ($0, -1, 0) })
+                timings.cpuDecide += Clock.since(t0)
+            }
+            if customGrad {
+                t0 = Clock.now()
+                drainPending(keep: 0)
+                try applyCustomGradients()
+                timings.cpuDecide += Clock.since(t0)
+            }
             if leafWise {
                 t0 = Clock.now()
                 try growLeafWiseTree(t: t, classIdx: classIdx)
@@ -1450,6 +2129,8 @@ public final class MacBooster {
             let gainsBuf = gainsBufs[k]
             let coverBuf = coverBufs[k]
             let featMaskBuf = featMaskBufs[colsampling ? k : 0]
+            let levelMaskBuf = levelMaskBufs[colLevelsActive ? k : 0]
+            let levelListBuf = levelListBufs[colLevelsActive ? k : 0]
             // Encode the ENTIRE tree as one command buffer: gradients,
             // quantisation, then per level scatter -> histograms ->
             // subtraction -> split search -> GPU split decisions, and finally
@@ -1470,17 +2151,24 @@ public final class MacBooster {
                 roundCB = cb
             }
             var e = engine.beginCompute(cb)
-            e.zero(maxGHBuf, length: 8)
+            if !customGrad { e.zero(maxGHBuf, length: 8) }
             e.zero(statsBuf, length: totalNodes * 16)
-            if K > 1 {
+            if multiclass {
+                if classIdx == 0 {
+                    e.dispatch("copy_floats", buffers: [predsBuf, roundPredsBuf],
+                               params: UInt32(rows * K),
+                               grid: MTLSize(width: rows * K, height: 1, depth: 1), threadgroup: tg1D)
+                }
                 e.dispatch("compute_gradients_multiclass",
-                                buffers: [predsBuf, labelsBuf, weightsBuf, ghBuf, maxGHBuf],
+                                buffers: [roundPredsBuf, labelsBuf, weightsBuf, ghBuf, maxGHBuf],
                                 params: GradMCParams(numSamples: UInt32(rows),
                                                      numClasses: UInt32(K),
                                                      classIndex: UInt32(classIdx),
                                                      hasWeights: hasWeights),
                                 grid: rowGrid, threadgroup: tg1D)
-            } else {
+            } else if let rk = rankGPU {
+                encodeRankGradients(e, rk)
+            } else if !customGrad {
                 let aux: Float
                 switch params.objective {
                 case .binaryLogistic: aux = params.scalePosWeight
@@ -1492,24 +2180,13 @@ public final class MacBooster {
                                 params: GradParams(numSamples: UInt32(rows),
                                                    objective: params.objective.rawValue,
                                                    alpha: params.alpha, aux: aux,
-                                                   hasWeights: hasWeights),
+                                                   hasWeights: hasWeights,
+                                              offset: UInt32(classIdx * rows)),
                                 grid: rowGrid, threadgroup: tg1D)
             }
-            e.dispatch("init_tree",
-                            buffers: [segStartL[0], buildCountL[0], activeTotalL[0],
-                                      numDeriveBuf, histArgsL[0], routeArgsL[0], boundsBuf],
-                            params: InitParams(rows: UInt32(rows),
-                                               samplesPerGroup: UInt32(samplesPerGroup),
-                                               numTiles: UInt32(numTiles)),
-                            grid: MTLSize(width: 1, height: 1, depth: 1),
-                            threadgroup: MTLSize(width: 1, height: 1, depth: 1))
-            gossActive = params.goss && t >= gossWarmup
-            let bagging = params.subsample < 1
-            let samplingActive = gossActive || bagging
-            treeSampled = samplingActive
             if colsampling {
                 let maskPtr = featMaskBuf.contents().bindMemory(to: UInt8.self, capacity: cols)
-                var rng = SplitMix64(seed: 0xC0150001 &+ UInt64(t) &* 0x9E3779B97F4A7C15)
+                var rng = SplitMix64(seed: 0xC0150001 &+ UInt64(t) &* 0x9E3779B97F4A7C15 &+ seedMix)
                 var any = false
                 for f in 0..<cols {
                     let keep: UInt8 = maskBase[f] == 1
@@ -1522,6 +2199,37 @@ public final class MacBooster {
                     maskPtr[candidates[Int(rng.next() % UInt64(candidates.count))]] = 1
                 }
             }
+            if colLevelsActive {
+                if colsampling {
+                    fillLevelMasks(k: k, t: t, treeMask: featMaskBuf.contents().bindMemory(to: UInt8.self, capacity: cols))
+                } else {
+                    maskBase.withUnsafeBufferPointer { fillLevelMasks(k: k, t: t, treeMask: $0.baseAddress!) }
+                }
+            }
+            let planIdx = colsampling ? k : 0
+            let plan = colsampling ? fillBuildPlan(k) : staticPlan
+            let activeTiles = plan.tiles
+            let tileListBuf = tileListBufs[planIdx], buildMaskBuf = buildMaskBufs[planIdx]
+            let featMapBuf = featMapBufs[planIdx]
+            let histBinsBuf = plan.compact ? compactBuf! : (bins4Buf ?? binsBuf)
+            e.dispatch("init_tree",
+                            buffers: [segStartL[0], buildCountL[0], activeTotalL[0],
+                                      numDeriveBuf, histArgsL[0], routeArgsL[0], boundsBuf],
+                            params: InitParams(rows: UInt32(rows),
+                                               samplesPerGroup: UInt32(samplesPerGroup),
+                                               numTiles: UInt32(activeTiles)),
+                            grid: MTLSize(width: 1, height: 1, depth: 1),
+                            threadgroup: MTLSize(width: 1, height: 1, depth: 1))
+            if plan.compact {
+                e.dispatch(bin4 ? "compact_bins4" : "compact_bins", buffers: [binsBuf, compactBuf!, featMapBuf],
+                           params: CompactParams(numSamples: UInt32(rows), numFeatures: UInt32(cols)),
+                           grid: MTLSize(width: rows, height: activeTiles, depth: 1),
+                           threadgroup: tg1D)
+            }
+            gossActive = params.goss && t >= gossWarmup
+            let bagging = params.subsample < 1
+            let samplingActive = gossActive || bagging
+            treeSampled = samplingActive
             if samplingActive {
                 e.zero(gossCursorBuf, length: 4)
                 e.zero(maxWGHBuf, length: 8)
@@ -1552,7 +2260,7 @@ public final class MacBooster {
                                 buffers: [ghBuf, gossThresholdBuf, orderBBuf,
                                           gossCursorBuf, maxWGHBuf],
                                 params: GossParams(numSamples: UInt32(rows),
-                                                   treeSeed: UInt32(t / K &+ 1),
+                                                   treeSeed: UInt32(t / K &+ 1) ^ UInt32(truncatingIfNeeded: seedMix),
                                                    otherProb: otherProb,
                                                    weight: gossActive ? gossWeight : 1),
                                 grid: rowGrid, threadgroup: tg1D)
@@ -1561,13 +2269,13 @@ public final class MacBooster {
                                           histArgsL[0], routeArgsL[0]],
                                 params: GossFinalizeParams(
                                     samplesPerGroup: UInt32(samplesPerGroup),
-                                    numTiles: UInt32(numTiles)),
+                                    numTiles: UInt32(activeTiles)),
                                 grid: MTLSize(width: 1, height: 1, depth: 1),
                                 threadgroup: MTLSize(width: 1, height: 1, depth: 1))
             }
             e.dispatch("quantize_gradients",
                             buffers: [ghBuf, samplingActive ? maxWGHBuf : maxGHBuf, ghqBuf],
-                            params: QuantParams(numSamples: UInt32(rows)),
+                            params: QuantParams(numSamples: UInt32(rows), precise: preciseHess),
                             grid: rowGrid, threadgroup: tg1D)
 
             func encodeRoute(_ d: Int, terminal: Bool) {
@@ -1597,39 +2305,45 @@ public final class MacBooster {
                     encodeRoute(d - 1, terminal: false)
                     swap(&histCurBuf, &histPrevBuf)
                 }
-                e.dispatch("zero_built",
-                           buffers: [buildCountL[d], histCurBuf],
-                           params: ZeroBuiltParams(
-                               sliceLen: UInt32(cols * nBins * histChannels),
-                               numNodes: UInt32(numLevel),
-                               samplesPerGroup: UInt32(samplesPerGroup)),
-                           grid: MTLSize(width: cols * nBins * histChannels,
-                                         height: numLevel, depth: 1),
-                           threadgroup: tg1D)
-                e.dispatchIndirect("build_histograms",
-                                        buffers: [binsBuf, ghqBuf, orderBuf(d),
+                // No pre-zeroing pass: single-group nodes are written densely
+                // and multi-group nodes by finalize_histograms.
+                e.dispatchIndirect(histKernel,
+                                        buffers: [histBinsBuf, ghqBuf, orderBuf(d),
                                                   segStartL[d], buildCountL[d], histCurBuf,
                                                   samplingActive ? maxWGHBuf : maxGHBuf,
-                                                  nodeSlotIdentBuf],
+                                                  nodeSlotIdentBuf, accBuf, tileListBuf,
+                                                  featMapBuf],
                                         params: HistParams(numSamples: UInt32(rows),
                                                            numFeatures: UInt32(cols),
                                                            numBins: UInt32(nBins),
                                                            numNodes: UInt32(numLevel),
                                                            samplesPerGroup: UInt32(samplesPerGroup)),
                                         indirect: histArgsL[d], threadgroup: tg1D)
+                e.dispatch("finalize_histograms",
+                           buffers: [buildCountL[d], nodeSlotIdentBuf, accBuf, histCurBuf,
+                                     samplingActive ? maxWGHBuf : maxGHBuf, buildMaskBuf],
+                           params: FinParams(numFeatures: UInt32(cols), numBins: UInt32(nBins),
+                                             numNodes: UInt32(numLevel),
+                                             samplesPerGroup: UInt32(samplesPerGroup), precise: preciseHess),
+                           grid: MTLSize(width: cols * nBins, height: numLevel, depth: 1),
+                           threadgroup: tg1D)
                 if d > 0 {
                     let sliceLen = cols * nBins * histChannels
                     e.dispatch("subtract_histograms",
-                                    buffers: [histPrevBuf, histCurBuf, deriveMapBuf, numDeriveBuf],
-                                    params: SubParams(sliceLen: UInt32(sliceLen)),
+                                    buffers: [histPrevBuf, histCurBuf, deriveMapBuf, numDeriveBuf,
+                                              buildMaskBuf],
+                                    params: SubParams(sliceLen: UInt32(sliceLen),
+                                                      featStride: UInt32(nBins * histChannels)),
                                     grid: MTLSize(width: sliceLen, height: numLevel / 2, depth: 1),
                                     threadgroup: tg1D)
                 }
-                e.dispatch("find_splits",
+                let simdSplits = simdSplitsAt(numLevel)
+                e.dispatch(simdSplits ? "find_splits_simd" : "find_splits",
                                 buffers: [histCurBuf, featFlagsBuf, featMaskBuf,
                                           monotoneBuf, splitResBuf, statsBuf,
-                                          nodeSlotIdentBuf],
-                                params: SplitParams(numFeatures: UInt32(cols),
+                                          nodeSlotIdentBuf, levelMaskBuf, levelListBuf, levelListBuf,
+                                 nodeSplitsBuf, icSetsBuf],
+                                params: colP(SplitParams(numFeatures: UInt32(cols),
                                                     numBins: UInt32(nBins),
                                                     numNodes: UInt32(numLevel),
                                                     lambda: lambda,
@@ -1639,14 +2353,17 @@ public final class MacBooster {
                                                     levelStart: UInt32(levelStart),
                                                     catL2: params.catL2,
                                                     minDataPerGroup: Float(params.minDataPerGroup),
-                                                    maxCatThreshold: UInt32(params.maxCatThreshold)),
-                                grid: MTLSize(width: cols, height: numLevel, depth: 1),
+                                                    maxCatThreshold: UInt32(params.maxCatThreshold),
+                                alpha: params.regAlpha, maxDelta: params.maxDeltaStep), spec: false),
+                                grid: MTLSize(width: simdSplits ? cols * 32 : cols,
+                                              height: numLevel, depth: 1),
                                 threadgroup: tg1D)
                 if !catIndex.isEmpty {
                     e.dispatch("find_splits_cat",
                                buffers: [histCurBuf, catIndexBuf, featMaskBuf, splitResBuf,
-                                         statsBuf, nodeSlotIdentBuf, splitMaskBuf],
-                               params: splitParams(numNodes: numLevel, levelStart: levelStart),
+                                         statsBuf, nodeSlotIdentBuf, splitMaskBuf, levelMaskBuf, levelListBuf, levelListBuf,
+                                 nodeSplitsBuf, icSetsBuf],
+                               params: colP(splitParams(numNodes: numLevel, levelStart: levelStart), spec: false),
                                grid: MTLSize(width: catIndex.count, height: numLevel, depth: 1),
                                threadgroup: tg1D, threadgroupGrid: true)
                 }
@@ -1663,14 +2380,15 @@ public final class MacBooster {
                                                      numLevel: UInt32(numLevel),
                                                      numFeatures: UInt32(cols),
                                                      numBins: UInt32(nBins),
-                                                     numTiles: UInt32(numTiles),
+                                                     numTiles: UInt32(activeTiles),
                                                      samplesPerGroup: UInt32(samplesPerGroup),
                                                      isLastLevel: d == maxDepth - 1 ? 1 : 0,
                                                      lambda: lambda,
                                                      learningRate: lr,
                                                      minSplitGain: params.minSplitGain,
                                                      catSmooth: params.catSmooth,
-                                                     minDataPerGroup: Float(params.minDataPerGroup)),
+                                                     minDataPerGroup: Float(params.minDataPerGroup),
+                                alpha: params.regAlpha, maxDelta: params.maxDeltaStep),
                                 grid: MTLSize(width: tgSize, height: 1, depth: 1),
                                 threadgroup: tg1D)
             }
@@ -1683,7 +2401,8 @@ public final class MacBooster {
                             buffers: [nodeSplitsBuf, leafValuesBuf, statsBuf, boundsBuf],
                             params: FinalParams(lastStart: UInt32((1 << maxDepth) - 1),
                                                 numLast: UInt32(1 << maxDepth),
-                                                lambda: lambda, learningRate: lr),
+                                                lambda: lambda, learningRate: lr,
+                                alpha: params.regAlpha, maxDelta: params.maxDeltaStep),
                             grid: MTLSize(width: 1 << maxDepth, height: 1, depth: 1),
                             threadgroup: tg1D)
             e.dispatch("copy_cover",
@@ -1723,8 +2442,14 @@ public final class MacBooster {
                                 grid: MTLSize(width: v.rows, height: 1, depth: 1),
                                 threadgroup: tg1D)
             }
-            e.end()
             let roundEnd = K == 1 || classIdx == K - 1 || t + 1 == totalTrees
+            if asyncEval && roundEnd, let v = valid, let vp = validPredsBuf {
+                e.dispatch("copy_floats", buffers: [vp, evalSnaps[(t / K + 1) % evalRing]],
+                           params: UInt32(v.rows * K),
+                           grid: MTLSize(width: v.rows * K, height: 1, depth: 1), threadgroup: tg1D)
+                pendingEvals.append((t / K + 1, cb))
+            }
+            e.end()
             if roundEnd {
                 cb.commit()
                 roundCB = nil
@@ -1787,38 +2512,102 @@ public final class MacBooster {
             let roundDone = (t + 1) % K == 0
             let round = (t + 1) / K
             let logNow = evalEvery > 0 && roundDone && (round % evalEvery == 0 || isLast)
-            let needAll = (valid != nil && roundDone) || logNow || isLast
+            let needAll = (valid != nil && roundDone && !asyncEval) || logNow || isLast
+                || (dart && roundDone)
             t0 = Clock.now()
             drainPending(keep: needAll ? 0 : pipelineDepth - 1)
+            if dart && roundDone {
+                // XGBoost Dart::NormalizeTrees for the K trees just added.
+                let newIdx = Array((dartWeights.count)..<(trees.count - initTreeCount))
+                // lr = eta even with K trees per round (XGBoost 3.4's
+                // weight_drop for multi:softprob: new trees 1 / (k + eta)).
+                let lrD = params.learningRate
+                let k = Float(dartDrop.count)
+                var factor: Float = 1, wNew: Float = 1
+                if !dartDrop.isEmpty {
+                    factor = params.dartNormalizeForest ? Float(1.0 / (1.0 + Double(lrD)))
+                                                        : Float(Double(k) / (Double(k) + Double(lrD)))
+                    wNew = params.dartNormalizeForest ? factor : Float(1.0 / (Double(k) + Double(lrD)))
+                    // Train preds lack the dropped trees; valid preds still
+                    // hold them at their old weight. New trees went in at 1.
+                    dartAdd(dartDrop.map { ($0, factor, factor - 1) }
+                            + newIdx.map { ($0, wNew - 1, wNew - 1) })
+                    for j in dartDrop {
+                        dartWeights[j] *= factor
+                        let g = initTreeCount + j
+                        trees[g].leaf = trees[g].leaf.map { $0 * factor }
+                    }
+                    for j in newIdx {
+                        let g = initTreeCount + j
+                        trees[g].leaf = trees[g].leaf.map { $0 * wNew }
+                    }
+                }
+                dartWeights += [Float](repeating: wNew, count: newIdx.count)
+                dartDrop.removeAll()
+            }
             timings.cpuDecide += Clock.since(t0)
 
             t0 = Clock.now()
             var line: String?
             if logNow {
-                let m = K > 1
+                // Train line keeps the built-in metric; a custom metric is
+                // evaluated on the validation set only.
+                // Multi-target: the metric over all rows x targets (XGBoost).
+                let m = multiclass
                     ? multiclassLogloss(predsPtr: predsPtr, labels: labels, rows: rows, K: K)
-                    : trainMetric(predsPtr: predsPtr, labels: labels, rows: rows)
-                line = String(format: "[%4d] train-%@: %.5f", round, metricName, m)
+                    : trainMetric(predsPtr: predsPtr, labels: labels, rows: rows * K)
+                line = String(format: "[%4d] train-%@: %.5f", round,
+                              multiclass ? EvalMetric.multiLogloss.rawValue : builtinMetricName, m)
             }
-            if let v = valid, let vp = validPredsBuf, roundDone {
-                let vpPtr = vp.contents().bindMemory(to: Float.self, capacity: v.rows * K)
-                let vm = K > 1
-                    ? multiclassLogloss(predsPtr: vpPtr, labels: v.labels, rows: v.rows, K: K)
-                    : evalMetric(predsPtr: vpPtr, labels: v.labels, rows: v.rows)
+            // Score finished rounds: this one (sync), or every snapshot the
+            // GPU has completed, oldest first (async; forced once the ring
+            // is about to wrap, or when this round must be logged / is last).
+            var toScore: [(round: Int, buf: MTLBuffer)] = []
+            if let vp = validPredsBuf, roundDone {
+                if asyncEval {
+                    while let f = pendingEvals.first,
+                          needAll || pendingEvals.count >= evalRing - 1
+                            || f.cb.status == .completed {
+                        f.cb.waitUntilCompleted()
+                        toScore.append((f.round, evalSnaps[f.round % evalRing]))
+                        pendingEvals.removeFirst()
+                    }
+                } else {
+                    toScore.append((round, vp))
+                }
+            }
+            var stopped = false
+            for (r, buf) in toScore {
+                guard let v = valid else { break }
+                let vpPtr = buf.contents().bindMemory(to: Float.self, capacity: v.rows * K)
+                let vm = try customMetric.map { try $0.fn(UnsafePointer(vpPtr), v.rows * K) }
+                    ?? (multiclass
+                        ? multiclassLogloss(predsPtr: vpPtr, labels: v.labels, rows: v.rows, K: K)
+                        : evalMetric(predsPtr: vpPtr, labels: v.labels, rows: v.rows * K,
+                                     groupPtr: validGroupPtr, groupWeights: v.groupWeights,
+                                     eras: v.eras))
                 evalHistory.append(vm)
                 if metricHigherIsBetter ? vm > bestMetric : vm < bestMetric {
-                    bestMetric = vm; bestIter = round; staleRounds = 0
+                    bestMetric = vm; bestIter = r; staleRounds = 0
                 } else {
                     staleRounds += 1
                 }
-                if logNow { line! += String(format: "   valid-%@: %.5f", metricName, vm) }
+                if logNow && r == round { line! += String(format: "   valid-%@: %.5f", metricName, vm) }
                 if earlyStoppingRounds > 0 && staleRounds >= earlyStoppingRounds {
-                    if let l = line { progress?(l) }
+                    if let l = line, r == round { progress?(l) }
                     progress?(String(format: "early stopping at iteration %d (best: %d, valid-%@ %.5f)",
-                                     round, bestIter, metricName, bestMetric))
-                    timings.finalize += Clock.since(t0)
+                                     r, bestIter, metricName, bestMetric))
+                    stopped = true
                     break
                 }
+            }
+            if stopped {
+                // Async: later rounds may be in flight; finish them (their
+                // trees are dropped with the rest past bestIter).
+                drainPending(keep: 0)
+                pendingEvals.removeAll()
+                timings.finalize += Clock.since(t0)
+                break
             }
             if let l = line { progress?(l) }
             timings.finalize += Clock.since(t0)
@@ -1833,6 +2622,9 @@ public final class MacBooster {
 
         forestCache = nil
         timings.total = Clock.since(tTotal)
+        engine.profiler?.write(extra: [
+            "rows": rows, "cols": cols, "trees": trees.count - initTreeCount,
+            "max_depth": maxDepth, "num_leaves": numLeaves, "total_s": timings.total])
         return timings
     }
 
@@ -1846,12 +2638,33 @@ public final class MacBooster {
         case .poisson: return .poisson
         case .tweedie: return .tweedie
         case .multiclass: return .multiLogloss
+        case .rankPairwise, .rankNDCG: return .ndcg
+        case .rankMAP: return .map
         }
     }
 
-    private var metricHigherIsBetter: Bool { effectiveMetric == .auc }
+    private var metricHigherIsBetter: Bool {
+        customMetric == nil && [.auc, .ndcg, .map, .corr, .spearman].contains(effectiveMetric)
+    }
 
-    private var metricName: String { effectiveMetric.rawValue }
+    private var builtinMetricName: String {
+        let m = effectiveMetric
+        if m == .ndcg || m == .map { return "\(m.rawValue)@\(params.metricTopK ?? params.rankTopK)" }
+        return m.rawValue
+    }
+    private var metricName: String { customMetric?.name ?? builtinMetricName }
+
+    var rankConfig: RankConfig {
+        RankConfig(kind: params.objective == .rankMAP ? .map
+                       : params.objective == .rankNDCG ? .ndcg : .pairwise,
+                   topK: params.rankTopK, expGain: params.ndcgExpGain,
+                   scoreNormalization: params.rankScoreNormalization,
+                   normalization: params.rankNormalization)
+    }
+    /// Name of the validation metric recorded in `evalHistory`.
+    public var evalMetricName: String {
+        customMetric?.name ?? (params.objective == .multiclass ? EvalMetric.multiLogloss.rawValue : metricName)
+    }
 
     /// Labels must be finite; binary logistic requires 0/1; poisson and
     /// tweedie require non-negative labels; multiclass requires class ids.
@@ -1862,6 +2675,26 @@ public final class MacBooster {
         let nonNegative = params.objective.usesLogLink
         let multiclass = params.objective == .multiclass
         let K = Float(params.numClasses)
+        if params.objective.isRanking {
+            let binary = params.objective == .rankMAP
+            let intGain = params.objective == .rankNDCG && params.ndcgExpGain
+            for (i, v) in labels.enumerated() {
+                guard v.isFinite && v >= 0 else {
+                    throw MacBoostError.invalidInput(
+                        "label at row \(i) is \(v); ranking labels must be finite and >= 0")
+                }
+                if binary && v != 0 && v != 1 {
+                    throw MacBoostError.invalidInput(
+                        "label at row \(i) is \(v); rank:map requires labels in {0, 1}")
+                }
+                if intGain && (v != v.rounded() || v > 31) {
+                    throw MacBoostError.invalidInput(
+                        "label at row \(i) is \(v); rank:ndcg with exponential gain needs " +
+                        "integer labels <= 31 (or ndcg_exp_gain=false)")
+                }
+            }
+            return
+        }
         var suspicious = false
         labels.withUnsafeBufferPointer { lp in
             var ok = true
@@ -1978,19 +2811,83 @@ public final class MacBooster {
 
     private func trainMetric(predsPtr: UnsafeMutablePointer<Float>, labels: [Float], rows: Int) -> Float {
         labels.withUnsafeBufferPointer { lp in
-            evalMetricRaw(predsPtr: predsPtr, labelsPtr: lp.baseAddress!, rows: rows)
+            evalMetricRaw(predsPtr: predsPtr, labelsPtr: lp.baseAddress!, rows: rows,
+                          groupPtr: trainGroupPtr, groupWeights: queryGroupWeights)
         }
     }
 
-    private func evalMetric(predsPtr: UnsafeMutablePointer<Float>, labels: [Float], rows: Int) -> Float {
+    private func evalMetric(predsPtr: UnsafeMutablePointer<Float>, labels: [Float], rows: Int,
+                            groupPtr: [Int], groupWeights: [Float]?, eras: [Int32]? = nil) -> Float {
         labels.withUnsafeBufferPointer { lp in
-            evalMetricRaw(predsPtr: predsPtr, labelsPtr: lp.baseAddress!, rows: rows)
+            evalMetricRaw(predsPtr: predsPtr, labelsPtr: lp.baseAddress!, rows: rows,
+                          groupPtr: groupPtr, groupWeights: groupWeights, eras: eras)
         }
+    }
+
+    /// Pearson correlation, or Spearman (average ranks for ties), of rows
+    /// `idx`; nil when either side is constant.
+    static func correlation(_ p: UnsafePointer<Float>, _ y: UnsafePointer<Float>, _ idx: [Int],
+                            spearman: Bool) -> Double? {
+        let n = idx.count
+        guard n >= 2 else { return nil }
+        func ranks(_ v: UnsafePointer<Float>) -> [Double] {
+            let ord = idx.indices.sorted { v[idx[$0]] < v[idx[$1]] }
+            var r = [Double](repeating: 0, count: n)
+            var i = 0
+            while i < n {
+                var j = i
+                while j + 1 < n && v[idx[ord[j + 1]]] == v[idx[ord[i]]] { j += 1 }
+                let avg = Double(i + j) / 2
+                for k in i...j { r[ord[k]] = avg }
+                i = j + 1
+            }
+            return r
+        }
+        let a: [Double] = spearman ? ranks(p) : idx.map { Double(p[$0]) }
+        let b: [Double] = spearman ? ranks(y) : idx.map { Double(y[$0]) }
+        let ma = a.reduce(0, +) / Double(n), mb = b.reduce(0, +) / Double(n)
+        var sab = 0.0, saa = 0.0, sbb = 0.0
+        for k in 0..<n {
+            let da = a[k] - ma, db = b[k] - mb
+            sab += da * db; saa += da * da; sbb += db * db
+        }
+        guard saa > 0 && sbb > 0 else { return nil }
+        return sab / (saa * sbb).squareRoot()
+    }
+
+    /// Mean per-era correlation (or the whole set's without eras).
+    static func eraCorrelation(_ p: UnsafePointer<Float>, _ y: UnsafePointer<Float>, rows: Int,
+                               eras: [Int32]?, spearman: Bool) -> Float {
+        guard let eras, eras.count == rows else {
+            return Float(correlation(p, y, Array(0..<rows), spearman: spearman) ?? 0)
+        }
+        let nEras = Int(eras.max() ?? 0) + 1
+        var members = [[Int]](repeating: [], count: nEras)
+        for i in 0..<rows { members[Int(eras[i])].append(i) }
+        var vals = [Double?](repeating: nil, count: nEras)
+        vals.withUnsafeMutableBufferPointer { vp in
+            let vb = vp.baseAddress!
+            DispatchQueue.concurrentPerform(iterations: nEras) { e in
+                vb[e] = correlation(p, y, members[e], spearman: spearman)
+            }
+        }
+        let ok = vals.compactMap { $0 }
+        return ok.isEmpty ? 0 : Float(ok.reduce(0, +) / Double(ok.count))
     }
 
     private func evalMetricRaw(predsPtr: UnsafePointer<Float>, labelsPtr: UnsafePointer<Float>,
-                               rows: Int) -> Float {
+                               rows: Int, groupPtr: [Int] = [], groupWeights: [Float]? = nil,
+                               eras: [Int32]? = nil) -> Float {
         switch effectiveMetric {
+        case .corr, .spearman:
+            return Self.eraCorrelation(predsPtr, labelsPtr, rows: rows, eras: eras,
+                                       spearman: effectiveMetric == .spearman)
+        case .ndcg, .map:
+            return Ranking.metric(effectiveMetric == .map ? .map : .ndcg, preds: predsPtr,
+                                  labels: labelsPtr, gptr: groupPtr.isEmpty ? [0, rows] : groupPtr,
+                                  weights: groupWeights,
+                                  topK: params.metricTopK ?? params.rankTopK,
+                                  expGain: params.ndcgExpGain)
         case .auto, .rmse:
             var mse: Float = 0
             vDSP_distancesq(predsPtr, 1, labelsPtr, 1, &mse, vDSP_Length(rows))
@@ -2155,18 +3052,22 @@ public final class MacBooster {
         forestCache = nil
     }
 
-    public func predict(featureMajor X: [Float], rows: Int, cols: Int) -> [Float] {
+    /// `numTrees` limits prediction to the first that many trees (all when
+    /// nil); for multiclass, pass rounds × classes.
+    public func predict(featureMajor X: [Float], rows: Int, cols: Int,
+                        numTrees: Int? = nil) -> [Float] {
         if let proj = projection {
             precondition(cols == proj.inputWidth, "projected model takes raw-width input")
             return predictTrees(featureMajor: proj.apply(featureMajor: X, rows: rows),
-                                rows: rows, cols: numFeatures)
+                                rows: rows, cols: numFeatures, numTrees: numTrees)
         }
-        return predictTrees(featureMajor: X, rows: rows, cols: cols)
+        return predictTrees(featureMajor: X, rows: rows, cols: cols, numTrees: numTrees)
     }
 
     /// Predict on already-projected (tree-width) input.
-    func predictTrees(featureMajor X: [Float], rows: Int, cols: Int) -> [Float] {
-        var out = predictRawScores(featureMajor: X, rows: rows, cols: cols)
+    func predictTrees(featureMajor X: [Float], rows: Int, cols: Int,
+                      numTrees: Int? = nil) -> [Float] {
+        var out = predictRawScores(featureMajor: X, rows: rows, cols: cols, numTrees: numTrees)
         if params.objective.usesLogLink {
             for i in 0..<out.count { out[i] = exp(out[i]) }
         }
@@ -2174,14 +3075,17 @@ public final class MacBooster {
     }
 
     /// Raw (untransformed) scores; used internally for warm starts.
-    func predictRawScores(featureMajor X: [Float], rows: Int, cols: Int) -> [Float] {
+    func predictRawScores(featureMajor X: [Float], rows: Int, cols: Int,
+                          numTrees: Int? = nil) -> [Float] {
         precondition(cols == numFeatures)
-        return rows >= 4096 && !trees.isEmpty
-            ? predictGPU(featureMajor: X, rows: rows, cols: cols)
-            : predictCPU(featureMajor: X, rows: rows, cols: cols)
+        let n = min(numTrees ?? trees.count, trees.count)
+        return rows >= 4096 && n > 0
+            ? predictGPU(featureMajor: X, rows: rows, cols: cols, numTrees: n)
+            : predictCPU(featureMajor: X, rows: rows, cols: cols, numTrees: n)
     }
 
-    private func predictGPU(featureMajor X: [Float], rows: Int, cols: Int) -> [Float] {
+    private func predictGPU(featureMajor X: [Float], rows: Int, cols: Int,
+                            numTrees: Int) -> [Float] {
         let K = trainedNumClasses
         let forest = forestBuffers()
         let xBuf = engine.makeBuffer(X)
@@ -2193,7 +3097,7 @@ public final class MacBooster {
                                   forest.leaves, forest.masks, baseBuf, outBuf],
                         params: ForestParams(numSamples: UInt32(rows),
                                              numFeatures: UInt32(cols),
-                                             numTrees: UInt32(trees.count),
+                                             numTrees: UInt32(numTrees),
                                              nodesPerTree: UInt32(forest.nodesPerTree),
                                              dataBins: UInt32(trainedNumBins - 1),
                                              numClasses: UInt32(K),
@@ -2207,11 +3111,75 @@ public final class MacBooster {
             count: rows * K))
     }
 
-    func predictCPU(featureMajor X: [Float], rows: Int, cols: Int) -> [Float] {
+    /// Heap index (children of n at 2n+1 / 2n+2) of the leaf row `i` of a
+    /// feature-major matrix reaches in `tr`. The CPU routing rule.
+    @inline(__always)
+    static func leafIndex(_ tr: Tree, _ xp: UnsafeBufferPointer<Float>, rows: Int, row i: Int,
+                          dataBins: Int) -> Int {
+        var n = 0
+        while tr.feature[n] >= 0 {
+            let f = Int(tr.feature[n])
+            let v = xp[f * rows + i]
+            let left: Bool
+            if UInt32(tr.flags[n]) & flagCategorical != 0 {
+                var cat = dataBins   // missing bin
+                if v.isFinite {
+                    let r = v.rounded(.toNearestOrEven)
+                    if r >= 0 && Int(r) < dataBins { cat = Int(r) }
+                }
+                left = (tr.catMask[n * 8 + cat / 32] >> (cat % 32)) & 1 != 0
+            } else if v.isNaN {
+                left = UInt32(tr.flags[n]) & flagDefaultLeft != 0
+            } else {
+                left = v <= tr.threshold[n]
+            }
+            n = 2 * n + 1 + (left ? 0 : 1)
+        }
+        return n
+    }
+
+    /// Leaf reached in each tree (XGBoost pred_leaf / sklearn apply), as the
+    /// leaf's heap index in its tree. Row-major (rows x trees); multiclass
+    /// trees are in training order (round-major, class within round).
+    public func predictLeaves(featureMajor X: [Float], rows: Int, cols: Int,
+                              numTrees: Int? = nil) -> [Int32] {
+        var input = X
+        if let proj = projection {
+            precondition(cols == proj.inputWidth, "projected model takes raw-width input")
+            input = proj.apply(featureMajor: X, rows: rows)
+        } else {
+            precondition(cols == numFeatures)
+        }
+        let localTrees = Array(trees.prefix(min(numTrees ?? trees.count, trees.count)))
+        let T = localTrees.count
+        var out = [Int32](repeating: 0, count: rows * T)
+        let dataBins = trainedNumBins - 1
+        let chunk = 16_384
+        let nChunks = (rows + chunk - 1) / chunk
+        input.withUnsafeBufferPointer { xp in
+            out.withUnsafeMutableBufferPointer { op in
+                DispatchQueue.concurrentPerform(iterations: nChunks) { c in
+                    for i in (c * chunk)..<min(rows, (c + 1) * chunk) {
+                        for (t, tr) in localTrees.enumerated() {
+                            op[i * T + t] = Int32(Self.leafIndex(tr, xp, rows: rows, row: i,
+                                                                 dataBins: dataBins))
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    func predictCPU(featureMajor X: [Float], rows: Int, cols: Int,
+                    numTrees: Int? = nil) -> [Float] {
         let K = trainedNumClasses
-        if K > 1 { return predictCPUMulticlass(featureMajor: X, rows: rows, cols: cols) }
+        let localTrees = Array(trees.prefix(numTrees ?? trees.count))
+        if K > 1 {
+            return predictCPUMulticlass(featureMajor: X, rows: rows, cols: cols,
+                                        localTrees: localTrees)
+        }
         var out = [Float](repeating: baseScore, count: rows)
-        let localTrees = trees
         let dataBins = trainedNumBins - 1
         let chunk = 16_384
         let nChunks = (rows + chunk - 1) / chunk
@@ -2220,26 +3188,8 @@ public final class MacBooster {
                 DispatchQueue.concurrentPerform(iterations: nChunks) { c in
                     for i in (c * chunk)..<min(rows, (c + 1) * chunk) {
                         for tr in localTrees {
-                            var n = 0
-                            while tr.feature[n] >= 0 {
-                                let f = Int(tr.feature[n])
-                                let v = xp[f * rows + i]
-                                let left: Bool
-                                if UInt32(tr.flags[n]) & flagCategorical != 0 {
-                                    var cat = dataBins   // missing bin
-                                    if v.isFinite {
-                                        let r = v.rounded(.toNearestOrEven)
-                                        if r >= 0 && Int(r) < dataBins { cat = Int(r) }
-                                    }
-                                    left = (tr.catMask[n * 8 + cat / 32] >> (cat % 32)) & 1 != 0
-                                } else if v.isNaN {
-                                    left = UInt32(tr.flags[n]) & flagDefaultLeft != 0
-                                } else {
-                                    left = v <= tr.threshold[n]
-                                }
-                                n = 2 * n + 1 + (left ? 0 : 1)
-                            }
-                            op[i] += tr.leaf[n]
+                            op[i] += tr.leaf[Self.leafIndex(tr, xp, rows: rows, row: i,
+                                                            dataBins: dataBins)]
                         }
                     }
                 }
@@ -2249,10 +3199,9 @@ public final class MacBooster {
     }
 
     private func predictCPUMulticlass(featureMajor X: [Float], rows: Int,
-                                      cols: Int) -> [Float] {
+                                      cols: Int, localTrees: [Tree]) -> [Float] {
         let K = trainedNumClasses
         var out = [Float](repeating: 0, count: rows * K)
-        let localTrees = trees
         let dataBins = trainedNumBins - 1
         X.withUnsafeBufferPointer { xp in
             out.withUnsafeMutableBufferPointer { op in
@@ -2338,6 +3287,7 @@ public final class MacBooster {
         p.numBins = m.numBins
         p.objective = obj
         p.numClasses = max(m.numClasses ?? 1, obj == .multiclass ? 3 : 1)
+        if obj != .multiclass { p.numTargets = m.numClasses ?? 1 }
         p.categoricalFeatures = Set(m.categorical)
         let b = try MacBooster(params: p)
         b.trees = m.trees

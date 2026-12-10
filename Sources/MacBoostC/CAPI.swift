@@ -8,6 +8,9 @@ import MacBoost
 
 private struct CConfig: Codable {
     var num_trees: Int?
+    var seed: UInt64?
+    var reg_alpha: Float?
+    var max_delta_step: Float?
     var max_depth: Int?
     var learning_rate: Float?
     var lambda: Float?
@@ -31,13 +34,37 @@ private struct CConfig: Codable {
     var scale_pos_weight: Float?
     var subsample: Float?
     var feature_fraction: Float?
+    var colsample_bylevel: Float?
+    var colsample_bynode: Float?
     var monotone_constraints: [Int]?
+    var interaction_constraints: [[Int]]?
+    var group: [Int]?
+    var group_weights: [Float]?
+    var valid_group: [Int]?
+    var valid_group_weights: [Float]?
+    var lambdarank_num_pair_per_sample: Int?
+    var lambdarank_pair_method: String?
+    var ndcg_exp_gain: Bool?
+    var lambdarank_score_normalization: Bool?
+    var lambdarank_normalization: Bool?
+    var eval_at: Int?
     var metric: String?
     var num_class: Int?
+    var num_target: Int?
+    var booster: String?
+    var bin_mode: String?
+    var missing_code: Int?
+    var valid_eras: [Int32]?
+    var rate_drop: Float?
+    var skip_drop: Float?
+    var one_drop: Bool?
+    var sample_type: String?
+    var normalize_type: String?
     var init_model: String?
     var allowed_features: [Int]?
     var num_leaves: Int?
     var projection: InputProjection?
+    var custom_metric_name: String?
 }
 
 private func makeParams(_ cfg: CConfig) throws -> BoosterParams {
@@ -62,10 +89,51 @@ private func makeParams(_ cfg: CConfig) throws -> BoosterParams {
     if let v = cfg.scale_pos_weight { p.scalePosWeight = v }
     if let v = cfg.subsample { p.subsample = v }
     if let v = cfg.feature_fraction { p.featureFraction = v }
+    if let v = cfg.colsample_bylevel { p.colsampleByLevel = v }
+    if let v = cfg.colsample_bynode { p.colsampleByNode = v }
     if let v = cfg.monotone_constraints { p.monotoneConstraints = v }
+    if let v = cfg.interaction_constraints { p.interactionConstraints = v }
+    if let v = cfg.lambdarank_num_pair_per_sample { p.rankTopK = v }
+    if let v = cfg.lambdarank_pair_method, v != "topk" {
+        throw MacBoostError.invalidInput("lambdarank_pair_method '\(v)': only 'topk' is supported")
+    }
+    if let v = cfg.ndcg_exp_gain { p.ndcgExpGain = v }
+    if let v = cfg.lambdarank_score_normalization { p.rankScoreNormalization = v }
+    if let v = cfg.lambdarank_normalization { p.rankNormalization = v }
+    if let v = cfg.eval_at { p.metricTopK = v }
     if let v = cfg.num_class { p.numClasses = v }
+    if let v = cfg.num_target { p.numTargets = v }
+    switch cfg.bin_mode ?? "quantile" {
+    case "quantile": break
+    case "levels": p.binMode = .levels
+    case let m: throw MacBoostError.invalidInput("bin_mode '\(m)': use 'quantile' or 'levels'")
+    }
+    switch cfg.booster ?? "gbtree" {
+    case "gbtree": break
+    case "dart": p.dart = true
+    case let b: throw MacBoostError.invalidInput("booster '\(b)': use 'gbtree' or 'dart'")
+    }
+    if let v = cfg.rate_drop { p.rateDrop = v }
+    if let v = cfg.skip_drop { p.skipDrop = v }
+    if let v = cfg.one_drop { p.oneDrop = v }
+    // XGBoost 3.4 deprecates booster="dart": the tree booster drops trees
+    // whenever dropout parameters are given. Either spelling turns DART on.
+    if p.rateDrop > 0 || p.oneDrop { p.dart = true }
+    switch cfg.sample_type ?? "uniform" {
+    case "uniform": break
+    case "weighted": p.dartWeightedSampling = true
+    case let s: throw MacBoostError.invalidInput("sample_type '\(s)': use 'uniform' or 'weighted'")
+    }
+    switch cfg.normalize_type ?? "tree" {
+    case "tree": break
+    case "forest": p.dartNormalizeForest = true
+    case let s: throw MacBoostError.invalidInput("normalize_type '\(s)': use 'tree' or 'forest'")
+    }
     if let v = cfg.allowed_features { p.allowedFeatures = Set(v) }
     if let v = cfg.num_leaves, v > 0 { p.numLeaves = v }
+    if let v = cfg.seed { p.seed = v }
+    if let v = cfg.reg_alpha { p.regAlpha = v }
+    if let v = cfg.max_delta_step { p.maxDeltaStep = v }
     if let v = cfg.metric, let m = EvalMetric(rawValue: v) { p.metric = m }
     switch cfg.objective ?? "regression" {
     case "regression", "l2", "mse": p.objective = .regression
@@ -76,6 +144,9 @@ private func makeParams(_ cfg: CConfig) throws -> BoosterParams {
     case "poisson": p.objective = .poisson
     case "tweedie": p.objective = .tweedie
     case "multiclass", "softmax": p.objective = .multiclass
+    case "rank:pairwise": p.objective = .rankPairwise
+    case "rank:ndcg", "lambdarank": p.objective = .rankNDCG
+    case "rank:map": p.objective = .rankMAP
     case let o: throw MacBoostError.internalError("unknown objective '\(o)'")
     }
     return p
@@ -90,6 +161,37 @@ private func booster(_ handle: UnsafeMutableRawPointer) -> MacBooster {
     Unmanaged<MacBooster>.fromOpaque(handle).takeUnretainedValue()
 }
 
+private func decodeConfig(_ paramsJSON: UnsafePointer<CChar>?) throws -> CConfig {
+    guard let paramsJSON else { return CConfig() }
+    return try JSONDecoder().decode(CConfig.self, from: Data(String(cString: paramsJSON).utf8))
+}
+
+/// A booster from the config, with custom callbacks and query groups set.
+private func makeBooster(_ cfg: CConfig, _ gradFn: MacBoostGradFn?,
+                         _ metricFn: MacBoostMetricFn?) throws -> MacBooster {
+    let b = try MacBooster(params: makeParams(cfg))
+    if let proj = cfg.projection { try b.setProjection(proj) }
+    if let gradFn {
+        b.customObjective = { preds, n, g, h in
+            guard gradFn(preds, Int64(n), g, h) == 0 else {
+                throw MacBoostError.invalidInput("custom objective raised an error")
+            }
+        }
+    }
+    if let metricFn {
+        b.customMetric = (cfg.custom_metric_name ?? "custom", { preds, n in
+            var v = 0.0
+            guard metricFn(preds, Int64(n), &v) == 0 else {
+                throw MacBoostError.invalidInput("custom metric raised an error")
+            }
+            return Float(v)
+        })
+    }
+    b.queryGroups = cfg.group
+    b.queryGroupWeights = cfg.group_weights
+    return b
+}
+
 @_cdecl("macboost_train")
 public func macboost_train(
     _ paramsJSON: UnsafePointer<CChar>?,
@@ -100,25 +202,53 @@ public func macboost_train(
     _ xValid: UnsafePointer<Float>?, _ validRows: Int64, _ yValid: UnsafePointer<Float>?,
     _ err: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
 ) -> UnsafeMutableRawPointer? {
+    macboost_train_ex(paramsJSON, x, rows, cols, rowMajor, y, w, xValid, validRows, yValid,
+                      nil, nil, err)
+}
+
+/// Custom objective: (raw scores, rows, grad out, hess out) -> 0 on success.
+public typealias MacBoostGradFn = @convention(c) (
+    UnsafePointer<Float>?, Int64, UnsafeMutablePointer<Float>?, UnsafeMutablePointer<Float>?
+) -> Int32
+/// Custom metric: (raw scores, rows, value out) -> 0 on success. Lower is better;
+/// its name comes from the config key "custom_metric_name".
+public typealias MacBoostMetricFn = @convention(c) (
+    UnsafePointer<Float>?, Int64, UnsafeMutablePointer<Double>?
+) -> Int32
+
+/// macboost_train plus optional custom objective / metric callbacks. A
+/// callback returning nonzero aborts training with an error; the binding
+/// keeps the original exception and re-raises it.
+@_cdecl("macboost_train_ex")
+public func macboost_train_ex(
+    _ paramsJSON: UnsafePointer<CChar>?,
+    _ x: UnsafePointer<Float>?, _ rows: Int64, _ cols: Int64,
+    _ rowMajor: Int32,
+    _ y: UnsafePointer<Float>?,
+    _ w: UnsafePointer<Float>?,
+    _ xValid: UnsafePointer<Float>?, _ validRows: Int64, _ yValid: UnsafePointer<Float>?,
+    _ gradFn: MacBoostGradFn?, _ metricFn: MacBoostMetricFn?,
+    _ err: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> UnsafeMutableRawPointer? {
     do {
         guard let x, let y, rows > 0, cols > 0 else {
             throw MacBoostError.internalError("null or empty training data")
         }
-        var cfg = CConfig()
-        if let paramsJSON {
-            let data = Data(String(cString: paramsJSON).utf8)
-            cfg = try JSONDecoder().decode(CConfig.self, from: data)
-        }
-        let b = try MacBooster(params: makeParams(cfg))
-        if let proj = cfg.projection { try b.setProjection(proj) }
-        let Y = Array(UnsafeBufferPointer(start: y, count: Int(rows)))
+        let cfg = try decodeConfig(paramsJSON)
+        let b = try makeBooster(cfg, gradFn, metricFn)
+        // Multi-target labels arrive target-major: rows x num_target values.
+        let nT = ["multiclass", "softmax"].contains(cfg.objective ?? "") ? 1 : (cfg.num_target ?? 1)
+        let Y = Array(UnsafeBufferPointer(start: y, count: Int(rows) * nT))
         var evalSet: EvalSet?
         if let xValid, let yValid, validRows > 0 {
             evalSet = EvalSet(
                 featureMajor: Array(UnsafeBufferPointer(start: xValid,
                                                         count: Int(validRows * cols))),
                 rows: Int(validRows),
-                labels: Array(UnsafeBufferPointer(start: yValid, count: Int(validRows))))
+                labels: Array(UnsafeBufferPointer(start: yValid, count: Int(validRows) * nT)))
+            evalSet?.groups = cfg.valid_group
+            evalSet?.groupWeights = cfg.valid_group_weights
+            evalSet?.eras = cfg.valid_eras
         }
         let verbose = cfg.verbose ?? false
         let weights = w.map { Array(UnsafeBufferPointer(start: $0, count: Int(rows))) }
@@ -136,6 +266,123 @@ public func macboost_train(
                   evalEvery: cfg.eval_every ?? 0,
                   initModel: initModel,
                   progress: verbose ? { print($0) } : nil)
+        return Unmanaged.passRetained(b).toOpaque()
+    } catch {
+        setError(err, "\(error)")
+        return nil
+    }
+}
+
+// MARK: - Binned datasets (fork): bin once, train many
+
+private func binned(_ h: UnsafeMutableRawPointer) -> BinnedMatrix {
+    Unmanaged<BinnedMatrix>.fromOpaque(h).takeUnretainedValue()
+}
+
+/// Bin a matrix once. dtype 0 = float32, 1 = uint8 codes, 2 = int8 codes.
+/// Config keys: num_bins, categorical_features, bin_mode, missing_code
+/// (integer codes). `reference` (nullable) imposes another dataset's binning.
+@_cdecl("macboost_dataset_create")
+public func macboost_dataset_create(
+    _ paramsJSON: UnsafePointer<CChar>?, _ x: UnsafeRawPointer?, _ rows: Int64, _ cols: Int64,
+    _ rowMajor: Int32, _ dtype: Int32, _ reference: UnsafeMutableRawPointer?,
+    _ err: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> UnsafeMutableRawPointer? {
+    do {
+        guard let x, rows > 0, cols > 0 else { throw MacBoostError.invalidInput("empty matrix") }
+        let cfg = try decodeConfig(paramsJSON)
+        let b = try MacBooster(params: makeParams(cfg))
+        let ref = reference.map { binned($0) }
+        let m: BinnedMatrix
+        if dtype == 0 {
+            m = try b.makeBinned(view: MatrixView(base: x.assumingMemoryBound(to: Float.self),
+                                                  rows: Int(rows), cols: Int(cols),
+                                                  rowMajor: rowMajor != 0),
+                                 mode: b.params.binMode, reference: ref)
+        } else {
+            m = try b.makeBinned(codes: x, signed: dtype == 2, rows: Int(rows), cols: Int(cols),
+                                 rowMajor: rowMajor != 0, missingCode: cfg.missing_code,
+                                 reference: ref)
+        }
+        return Unmanaged.passRetained(m).toOpaque()
+    } catch {
+        setError(err, "\(error)")
+        return nil
+    }
+}
+
+@_cdecl("macboost_dataset_free")
+public func macboost_dataset_free(_ h: UnsafeMutableRawPointer?) {
+    if let h { Unmanaged<BinnedMatrix>.fromOpaque(h).release() }
+}
+
+/// [rows, cols, num_bins] of a dataset.
+@_cdecl("macboost_dataset_shape")
+public func macboost_dataset_shape(_ h: UnsafeMutableRawPointer?, _ out: UnsafeMutablePointer<Int64>?) {
+    guard let h, let out else { return }
+    let m = binned(h)
+    out[0] = Int64(m.rows); out[1] = Int64(m.cols); out[2] = Int64(m.numBins)
+}
+
+@_cdecl("macboost_dataset_shares_binning")
+public func macboost_dataset_shares_binning(_ a: UnsafeMutableRawPointer?,
+                                            _ b: UnsafeMutableRawPointer?) -> Int32 {
+    guard let a, let b else { return 0 }
+    return binned(a).sharesBinning(with: binned(b)) ? 1 : 0
+}
+
+@_cdecl("macboost_dataset_subset")
+public func macboost_dataset_subset(
+    _ h: UnsafeMutableRawPointer?, _ idx: UnsafePointer<Int64>?, _ n: Int64,
+    _ err: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> UnsafeMutableRawPointer? {
+    do {
+        guard let h, let idx, n > 0 else { throw MacBoostError.invalidInput("empty subset") }
+        let m = binned(h)
+        let b = try MacBooster(params: BoosterParams())
+        let sub = try b.subset(m, rows: (0..<Int(n)).map { Int(idx[$0]) })
+        return Unmanaged.passRetained(sub).toOpaque()
+    } catch {
+        setError(err, "\(error)")
+        return nil
+    }
+}
+
+/// Train on a dataset. The validation set (optional) is either a dataset
+/// built with reference = the training one (validDs) or raw float32
+/// feature-major rows (xValid), with labels yValid.
+@_cdecl("macboost_train_binned")
+public func macboost_train_binned(
+    _ paramsJSON: UnsafePointer<CChar>?, _ ds: UnsafeMutableRawPointer?,
+    _ y: UnsafePointer<Float>?, _ w: UnsafePointer<Float>?,
+    _ validDs: UnsafeMutableRawPointer?,
+    _ xValid: UnsafePointer<Float>?, _ validRows: Int64, _ yValid: UnsafePointer<Float>?,
+    _ gradFn: MacBoostGradFn?, _ metricFn: MacBoostMetricFn?,
+    _ err: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> UnsafeMutableRawPointer? {
+    do {
+        guard let ds, let y else { throw MacBoostError.invalidInput("null dataset or labels") }
+        let m = binned(ds)
+        let cfg = try decodeConfig(paramsJSON)
+        let b = try makeBooster(cfg, gradFn, metricFn)
+        let nT = ["multiclass", "softmax"].contains(cfg.objective ?? "") ? 1 : (cfg.num_target ?? 1)
+        let rows = m.rows
+        let Y = Array(UnsafeBufferPointer(start: y, count: rows * nT))
+        let weights = w.map { Array(UnsafeBufferPointer(start: $0, count: rows)) }
+        var evalSet: EvalSet?
+        let vb = validDs.map { binned($0) }
+        if let yValid, validRows > 0 {
+            let xv = xValid.map { Array(UnsafeBufferPointer(start: $0, count: Int(validRows) * m.cols)) } ?? []
+            evalSet = EvalSet(featureMajor: xv, rows: Int(validRows),
+                              labels: Array(UnsafeBufferPointer(start: yValid, count: Int(validRows) * nT)))
+            evalSet?.groups = cfg.valid_group
+            evalSet?.groupWeights = cfg.valid_group_weights
+            evalSet?.eras = cfg.valid_eras
+        }
+        let verbose = cfg.verbose ?? false
+        try b.fit(binned: m, labels: Y, weights: weights, valid: evalSet, validBinned: vb,
+                  earlyStoppingRounds: cfg.early_stopping_rounds ?? 0,
+                  evalEvery: cfg.eval_every ?? 0, progress: verbose ? { print($0) } : nil)
         return Unmanaged.passRetained(b).toOpaque()
     } catch {
         setError(err, "\(error)")
@@ -208,6 +455,68 @@ public func macboost_predict(
     let preds = b.predict(featureMajor: X, rows: Int(rows), cols: Int(cols))
     preds.withUnsafeBufferPointer { out.update(from: $0.baseAddress!, count: $0.count) }
     return 0
+}
+
+/// Like macboost_predict, using only the first `numTrees` trees (rounds ×
+/// classes for multiclass); numTrees < 0 means all.
+@_cdecl("macboost_predict_n")
+public func macboost_predict_n(
+    _ handle: UnsafeMutableRawPointer?,
+    _ x: UnsafePointer<Float>?, _ rows: Int64, _ cols: Int64, _ numTrees: Int64,
+    _ out: UnsafeMutablePointer<Float>?,
+    _ err: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> Int32 {
+    guard let handle, let x, let out else { setError(err, "null argument"); return -1 }
+    let b = booster(handle)
+    guard Int(cols) == b.inputWidth else {
+        setError(err, "model expects \(b.inputWidth) features, got \(cols)")
+        return -1
+    }
+    let X = Array(UnsafeBufferPointer(start: x, count: Int(rows * cols)))
+    let preds = b.predict(featureMajor: X, rows: Int(rows), cols: Int(cols),
+                          numTrees: numTrees < 0 ? nil : Int(numTrees))
+    preds.withUnsafeBufferPointer { out.update(from: $0.baseAddress!, count: $0.count) }
+    return 0
+}
+
+/// Leaf heap index per (row, tree), row-major into out (rows x trees used).
+/// numTrees < 0 = all. Returns the number of trees used, or -1 on error.
+@_cdecl("macboost_predict_leaf")
+public func macboost_predict_leaf(
+    _ handle: UnsafeMutableRawPointer?,
+    _ x: UnsafePointer<Float>?, _ rows: Int64, _ cols: Int64, _ numTrees: Int64,
+    _ out: UnsafeMutablePointer<Int32>?,
+    _ err: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> Int64 {
+    guard let handle, let x, let out else { setError(err, "null argument"); return -1 }
+    let b = booster(handle)
+    guard Int(cols) == b.inputWidth else {
+        setError(err, "model expects \(b.inputWidth) features, got \(cols)")
+        return -1
+    }
+    let X = Array(UnsafeBufferPointer(start: x, count: Int(rows * cols)))
+    let T = numTrees < 0 ? b.trees.count : min(Int(numTrees), b.trees.count)
+    let leaves = b.predictLeaves(featureMajor: X, rows: Int(rows), cols: Int(cols), numTrees: T)
+    leaves.withUnsafeBufferPointer { out.update(from: $0.baseAddress!, count: $0.count) }
+    return Int64(T)
+}
+
+/// Validation metric after every boosting round of the last fit (before
+/// early-stopping truncation). Writes up to `cap` values; returns the count.
+@_cdecl("macboost_eval_history")
+public func macboost_eval_history(_ handle: UnsafeMutableRawPointer?,
+                                  _ out: UnsafeMutablePointer<Float>?, _ cap: Int64) -> Int64 {
+    guard let handle else { return -1 }
+    let h = booster(handle).evalHistory
+    if let out { for i in 0..<min(h.count, Int(cap)) { out[i] = h[i] } }
+    return Int64(h.count)
+}
+
+/// Name of the validation metric (e.g. "rmse"). Caller frees with macboost_free_string.
+@_cdecl("macboost_eval_metric")
+public func macboost_eval_metric(_ handle: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>? {
+    guard let handle else { return nil }
+    return strdup(booster(handle).evalMetricName)
 }
 
 @_cdecl("macboost_num_classes")

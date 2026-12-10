@@ -10,4 +10,6 @@ predictions.csv
 higgs-cache/
 python/dist/
 python/build/
+.venv/
+.pytest_cache/
 private/

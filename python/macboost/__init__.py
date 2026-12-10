@@ -41,13 +41,19 @@ except ImportError:
 
 from .projection import Projection
 
-__all__ = ["MacBoostRegressor", "MacBoostClassifier", "MacBoostError", "Projection"]
+__all__ = ["MacBoostRegressor", "MacBoostClassifier", "MacBoostRanker", "MacBoostError", "Dataset",
+           "fit_many", "era_scores", "EraScores",
+           "Projection"]
 __version__ = "1.6.3"
 
 # Native LightGBM / XGBoost spellings -> canonical macboost names.
 _ALIASES = {
     "num_trees": "n_estimators",
     "num_iterations": "n_estimators",
+    "seed": "random_state",
+    "lambda_l1": "reg_alpha",
+    "reg_alpha_l1": "reg_alpha",
+    "random_seed": "random_state",
     "num_boost_round": "n_estimators",
     "num_round": "n_estimators",
     "eta": "learning_rate",
@@ -66,6 +72,7 @@ _ALIASES = {
     "bagging_fraction": "subsample",
     "feature_fraction": "colsample_bytree",
     "colsample": "colsample_bytree",
+    "feature_fraction_bynode": "colsample_bynode",
     "eval_metric": "metric",
     "scale_pos_weight": "scale_pos_weight",
     "monotone_constraints": "monotone_constraints",
@@ -81,12 +88,220 @@ _PARAM_NAMES = (
     "objective", "alpha", "tweedie_variance_power", "scale_pos_weight",
     "subsample", "colsample_bytree", "monotone_constraints", "metric",
     "importance_type", "feature_selection", "selection_rounds",
-    "selection_estimators", "selection_alpha", "allowed_features",
+    "selection_estimators", "selection_alpha", "allowed_features", "random_state",
+    "reg_alpha", "max_delta_step", "colsample_bylevel", "colsample_bynode",
+    "interaction_constraints", "booster", "rate_drop", "skip_drop", "one_drop",
+    "sample_type", "normalize_type", "bin_mode",
 )
 
 
 def _canonical(name):
     return _ALIASES.get(name, name)
+
+
+class Dataset:
+    """Bin once, train many (fork). The features are binned on the GPU when the
+    Dataset is built and stay there; every fit on it (or on a `subset` of its
+    rows, e.g. one era fold) skips binning.
+
+    X: float array (NaN = missing), or uint8 / int8 integer codes, which are
+    binned straight from the 8-bit values and never widened to float: a
+    5M x 2000 int8 matrix needs 10 GB as codes, 40 GB as float32. Every row
+    is counted, so features with at most max_bin - 1 distinct codes get one
+    bin per code (thresholds in code units: predict on the same codes).
+    `missing_code` marks a missing value in integer input.
+
+    bin_mode: "quantile" (default: XGBoost-style quantile edges, one bin per
+    value when a feature has few distinct values) or "levels" (one bin per
+    distinct value for every numeric feature; an error if one has more than
+    max_bin - 1).
+
+    reference: another Dataset whose binning to reuse (validation / test sets:
+    `Dataset(Xv, yv, reference=train)`).
+
+    label / weight / group (query group sizes, ranking) / era (per-row group
+    ids, e.g. eras, for per-era metrics) travel with the rows.
+    """
+
+    def __init__(self, X, label=None, *, weight=None, group=None, era=None,
+                 reference=None, max_bin=256, bin_mode="quantile",
+                 categorical_features=None, missing_code=None, feature_names=None):
+        if not _core.native_available():
+            raise MacBoostError("Dataset requires the native Metal core")
+        names = feature_names
+        if names is None and hasattr(X, "columns"):
+            names = [str(c) for c in X.columns]
+        X = _interop.to_numpy(X)
+        if missing_code is None and reference is not None:
+            missing_code = reference._missing_code      # same codes, same meaning
+        self._missing_code = missing_code
+        cfg = {"num_bins": int(max_bin), "bin_mode": str(bin_mode)}
+        if categorical_features:
+            cfg["categorical_features"] = [int(f) for f in categorical_features]
+        if missing_code is not None:
+            cfg["missing_code"] = int(missing_code)
+        self._handle = _core.dataset_create(
+            cfg, X, None if reference is None else reference._handle)
+        self._set_meta(label, weight, group, era, names)
+
+    def _set_meta(self, label, weight, group, era, names):
+        n = self._handle.rows
+        def arr(v, what, dtype=np.float32):
+            if v is None:
+                return None
+            a = np.asarray(_interop.to_numpy(v), dtype=dtype)
+            if a.shape[0] != n:
+                raise ValueError(f"{what} has {a.shape[0]} rows, the Dataset has {n}")
+            return a
+        self.label = arr(label, "label")
+        self.weight = arr(weight, "weight")
+        self.era = arr(era, "era", np.int64) if era is not None else None
+        self.group = None if group is None else np.asarray(group, dtype=np.int64)
+        if self.group is not None and int(self.group.sum()) != n:
+            raise ValueError(f"group sizes sum to {int(self.group.sum())}, the Dataset has {n} rows")
+        self.feature_names = names
+
+    @property
+    def num_row(self):
+        return self._handle.rows
+
+    @property
+    def num_col(self):
+        return self._handle.cols
+
+    @property
+    def num_bins(self):
+        """Bins in use (16 when every feature fits: the 4-bit histogram path)."""
+        return self._handle.num_bins
+
+    @property
+    def shape(self):
+        return (self._handle.rows, self._handle.cols)
+
+    def subset(self, rows):
+        """These rows (indices or a boolean mask), binned already: no re-binning.
+        Labels, weights and eras follow; query groups follow when the rows keep
+        whole groups contiguous."""
+        idx = np.asarray(rows)
+        if idx.dtype == bool:
+            if idx.shape[0] != self.num_row:
+                raise ValueError("boolean mask length differs from the Dataset")
+            idx = np.flatnonzero(idx)
+        idx = idx.astype(np.int64).ravel()
+        out = Dataset.__new__(Dataset)
+        out._handle = _core.dataset_subset(self._handle, idx)
+        out._missing_code = self._missing_code
+        group = None
+        if self.group is not None:
+            gid = np.repeat(np.arange(len(self.group)), self.group)[idx]
+            starts = np.flatnonzero(np.r_[True, gid[1:] != gid[:-1]])
+            if len(np.unique(gid)) != len(starts):
+                raise ValueError("subset splits or reorders query groups")
+            group = np.diff(np.r_[starts, len(idx)])
+        out._set_meta(None if self.label is None else self.label[idx],
+                      None if self.weight is None else self.weight[idx],
+                      group, None if self.era is None else self.era[idx],
+                      self.feature_names)
+        return out
+
+    def __repr__(self):
+        return f"Dataset({self.num_row} x {self.num_col}, {self.num_bins} bins)"
+
+
+class EraScores:
+    """Per-era correlation summary: eras, per_era, mean, std, sharpe
+    (mean / std), and max_drawdown of the cumulative per-era score."""
+
+    def __init__(self, eras, per_era):
+        self.eras = eras
+        self.per_era = per_era
+        self.mean = float(np.mean(per_era)) if len(per_era) else float("nan")
+        self.std = float(np.std(per_era, ddof=1)) if len(per_era) > 1 else float("nan")
+        self.sharpe = self.mean / self.std if self.std and self.std > 0 else float("nan")
+        cum = np.cumsum(per_era)
+        self.max_drawdown = float(np.max(np.maximum.accumulate(np.r_[0.0, cum])[1:] - cum)) \
+            if len(per_era) else float("nan")
+
+    def __repr__(self):
+        return (f"EraScores({len(self.eras)} eras: mean {self.mean:.5f}, std {self.std:.5f}, "
+                f"sharpe {self.sharpe:.3f}, max_drawdown {self.max_drawdown:.5f})")
+
+
+def era_scores(y_true, y_pred, era, method="spearman"):
+    """Correlation of predictions and targets within each era:
+    method "spearman" (rank, ties averaged) or "pearson".
+    Eras where either side is constant are skipped. Matches the per-era
+    metric="corr" / "spearman" used for early stopping."""
+    from scipy.stats import rankdata
+    y_true = np.asarray(_interop.to_numpy(y_true), dtype=np.float64).ravel()
+    y_pred = np.asarray(_interop.to_numpy(y_pred), dtype=np.float64).ravel()
+    era = np.asarray(_interop.to_numpy(era)).ravel()
+    if not (len(y_true) == len(y_pred) == len(era)):
+        raise ValueError("y_true, y_pred and era must have the same length")
+    if method not in ("spearman", "pearson"):
+        raise ValueError("method must be 'spearman' or 'pearson'")
+    order = np.argsort(era, kind="stable")
+    uniq, starts = np.unique(era[order], return_index=True)
+    bounds = np.r_[starts, len(era)]
+    keep, vals = [], []
+    for k, e in enumerate(uniq):
+        idx = order[bounds[k]:bounds[k + 1]]
+        a, b = y_pred[idx], y_true[idx]
+        if method == "spearman":
+            a, b = rankdata(a), rankdata(b)
+        a, b = a - a.mean(), b - b.mean()
+        den = np.sqrt((a * a).sum() * (b * b).sum())
+        if den > 0:
+            keep.append(e)
+            vals.append(float((a * b).sum() / den))
+    return EraScores(np.asarray(keep), np.asarray(vals))
+
+
+def fit_many(estimators, X, y=None, *, n_jobs=None, **fit_kwargs):
+    """Fit several estimators on the same data at once (fork) and return them.
+
+    The data is binned once into a shared Dataset when the estimators agree on
+    binning (max_bin, bin_mode, categorical_features; no projection, feature
+    selection or warm start), then the fits run on n_jobs threads (default:
+    up to 4). Each fit has its own Metal queue, so one fit's CPU work and GPU
+    waits overlap the others' GPU work: small and medium datasets, which
+    leave the GPU idle between dependent kernels, gain the most. Every model
+    equals its own sequential fit exactly. fit_kwargs go to every fit
+    (eval_set, sample_weight, ...)."""
+    import concurrent.futures as _cf
+    estimators = list(estimators)
+    if not estimators:
+        return []
+    data, target = X, y
+    key = lambda e: (e.max_bin, getattr(e, "bin_mode", "quantile"),
+                     tuple(e.categorical_features or ()))
+    if (not isinstance(X, Dataset) and len(estimators) > 1
+            and len({key(e) for e in estimators}) == 1
+            and not any(e.projection is not None or e.feature_selection for e in estimators)
+            and fit_kwargs.get("init_model") is None):
+        e0 = estimators[0]
+        ev = fit_kwargs.get("eval_set")
+        data = Dataset(X, max_bin=e0.max_bin, bin_mode=getattr(e0, "bin_mode", "quantile"),
+                       categorical_features=e0.categorical_features)
+        if ev is not None:
+            ev = ev[0] if isinstance(ev, list) else ev
+            if not isinstance(ev, Dataset) and not isinstance(ev[0], Dataset):
+                fit_kwargs = dict(fit_kwargs, eval_set=(Dataset(ev[0], reference=data),
+                                                        _interop.to_numpy(ev[1])))
+    jobs = n_jobs or min(4, len(estimators))
+    with _cf.ThreadPoolExecutor(max_workers=jobs) as pool:
+        futs = [pool.submit(e.fit, data, target, **fit_kwargs) for e in estimators]
+        return [f.result() for f in futs]
+
+
+def _dataset_eval(ev):
+    """eval_set entry -> (X, y, eras) with a Dataset's handle and metadata."""
+    if isinstance(ev, Dataset):
+        return ev._handle, ev.label, ev.era
+    Xv, yv = ev
+    if isinstance(Xv, Dataset):
+        return Xv._handle, (Xv.label if yv is None else _interop.to_numpy(yv)), Xv.era
+    return _interop.to_numpy(Xv), _interop.to_numpy(yv), None
 
 
 class FeatureSelection:
@@ -133,7 +348,11 @@ class _BaseBooster:
                  importance_type="gain", projection=None, feature_selection=False,
                  selection_rounds=20, selection_estimators=None,
                  selection_alpha=0.05,
-                 allowed_features=None, **aliases):
+                 allowed_features=None, random_state=None, reg_alpha=0.0,
+                 max_delta_step=0.0, colsample_bylevel=1.0, colsample_bynode=1.0,
+                 interaction_constraints=None, booster="gbtree", rate_drop=0.0,
+                 skip_drop=0.0, one_drop=False, sample_type="uniform",
+                 normalize_type="tree", bin_mode="quantile", **aliases):
         self.n_estimators = n_estimators
         self.max_depth = max_depth
         self.num_leaves = num_leaves
@@ -150,6 +369,13 @@ class _BaseBooster:
         self.early_stopping_rounds = early_stopping_rounds
         self.verbose = verbose
         self.goss = goss
+        self.booster = booster
+        self.rate_drop = rate_drop
+        self.skip_drop = skip_drop
+        self.one_drop = one_drop
+        self.sample_type = sample_type
+        self.normalize_type = normalize_type
+        self.bin_mode = bin_mode
         self.goss_top_rate = goss_top_rate
         self.goss_other_rate = goss_other_rate
         self.objective = objective
@@ -167,6 +393,12 @@ class _BaseBooster:
         self.selection_estimators = selection_estimators
         self.selection_alpha = selection_alpha
         self.allowed_features = allowed_features
+        self.random_state = random_state
+        self.reg_alpha = reg_alpha
+        self.max_delta_step = max_delta_step
+        self.colsample_bylevel = colsample_bylevel
+        self.colsample_bynode = colsample_bynode
+        self.interaction_constraints = interaction_constraints
         self._handle = None
         self.classes_ = None
         for key, value in aliases.items():
@@ -188,8 +420,21 @@ class _BaseBooster:
         return self
 
     # ---------------------------------------------------------------------
+    def _seed(self):
+        """random_state as a non-negative int; None means 0 (the default
+        sampling stream, identical to fits made before this parameter)."""
+        rs = self.random_state
+        if rs is None:
+            return 0
+        if isinstance(rs, (bool, np.bool_)) or not isinstance(rs, (int, np.integer)):
+            raise TypeError("random_state must be an int or None")
+        if rs < 0:
+            raise ValueError("random_state must be >= 0")
+        return int(rs) & 0xFFFFFFFFFFFFFFFF
+
     def _config(self, early_stopping_rounds, eval_every):
-        objective = self.objective or self._objective
+        objective = self._objective if callable(self.objective) else (
+            self.objective or self._objective)
         cfg = {
             "num_trees": self.n_estimators,
             "max_depth": self.max_depth,
@@ -214,11 +459,31 @@ class _BaseBooster:
             "scale_pos_weight": self.scale_pos_weight,
             "subsample": self.subsample,
             "feature_fraction": self.colsample_bytree,
+            "seed": self._seed(),
+            "reg_alpha": self.reg_alpha,
+            "max_delta_step": self.max_delta_step,
+            "colsample_bylevel": self.colsample_bylevel,
+            "colsample_bynode": self.colsample_bynode,
         }
-        if self.metric and self.metric != "auto":
+        if self.booster != "gbtree" or self.rate_drop or self.one_drop or self.skip_drop:
+            # DART: booster="dart", or (XGBoost 3.4 style) dropout parameters on
+            # the tree booster; XGBoost's parameter names.
+            cfg.update(booster=str(self.booster), rate_drop=float(self.rate_drop),
+                       skip_drop=float(self.skip_drop), one_drop=bool(self.one_drop),
+                       sample_type=str(self.sample_type),
+                       normalize_type=str(self.normalize_type))
+        if self.bin_mode != "quantile":
+            cfg["bin_mode"] = str(self.bin_mode)
+        if self.metric and self.metric != "auto" and not callable(self.metric):
             cfg["metric"] = self.metric
         if self.monotone_constraints:
             cfg["monotone_constraints"] = list(self.monotone_constraints)
+        ic = self.interaction_constraints
+        if ic is not None:
+            if isinstance(ic, str):                 # XGBoost string form "[[0, 1], [2]]"
+                import json
+                ic = json.loads(ic)
+            cfg["interaction_constraints"] = [[int(f) for f in g] for g in ic]
         if self.categorical_features:
             cfg["categorical_features"] = list(self.categorical_features)
         if self.allowed_features is not None:
@@ -228,6 +493,7 @@ class _BaseBooster:
         proj = Projection.coerce(self.projection)
         if proj is not None:
             cfg["projection"] = proj.to_dict()
+        cfg.update(getattr(self, "_fit_extra", None) or {})
         return cfg
 
     def select_features(self, X, y, sample_weight=None, rounds=None,
@@ -270,8 +536,8 @@ class _BaseBooster:
                                 rounds=rounds if rounds is not None
                                 else self.selection_rounds)
 
-    def fit(self, X, y, eval_set=None, early_stopping_rounds=None, eval_every=0,
-            sample_weight=None, init_model=None):
+    def fit(self, X, y=None, eval_set=None, early_stopping_rounds=None, eval_every=0,
+            sample_weight=None, init_model=None, eval_era=None):
         if not _core.native_available():
             raise MacBoostError(
                 "training requires the native Metal core (Apple silicon, "
@@ -282,15 +548,38 @@ class _BaseBooster:
 
         eval_set: (X_valid, y_valid) tuple, or [(X_valid, y_valid)] in the
         LightGBM/XGBoost list style. early_stopping_rounds here overrides
-        the constructor value (both places accepted, like XGBoost)."""
-        X, y = _interop.to_numpy(X), _interop.to_numpy(y)
+        the constructor value (both places accepted, like XGBoost).
+
+        X may be a Dataset (bin once, train many): y and sample_weight then
+        default to its label and weight. eval_set may hold a Dataset built
+        with reference=X. eval_era: per-row era ids of the eval set, for
+        the per-era metrics (metric="corr" / "spearman": mean over eras);
+        defaults to the eval Dataset's era."""
+        ds = X if isinstance(X, Dataset) else None
+        if ds is not None:
+            if init_model is not None or self.feature_selection:
+                raise ValueError("init_model and feature_selection need raw X, not a Dataset")
+            y = ds.label if y is None else y
+            sample_weight = ds.weight if sample_weight is None else sample_weight
+            if self.projection is not None:
+                raise ValueError("projection needs raw X, not a Dataset")
+            X = ds._handle
+        else:
+            X = _interop.to_numpy(X)
+        if y is None:
+            raise ValueError("y is required (or a Dataset with a label)")
+        y = _interop.to_numpy(y)
         sample_weight = _interop.to_numpy(sample_weight)
         if isinstance(eval_set, list):
             if len(eval_set) != 1:
                 raise ValueError("only a single eval_set is supported")
             eval_set = eval_set[0]
         if eval_set is not None:
-            eval_set = tuple(_interop.to_numpy(a) for a in eval_set)
+            Xv, yv, ev_era = _dataset_eval(eval_set)
+            if yv is None:
+                raise ValueError("the eval Dataset has no label")
+            eval_set = (Xv, yv)
+            eval_era = ev_era if eval_era is None else eval_era
         rounds = (self.early_stopping_rounds if early_stopping_rounds is None
                   else early_stopping_rounds)
         if rounds and eval_set is None:
@@ -308,6 +597,13 @@ class _BaseBooster:
         cfg = self._config(rounds, eval_every)
         if self.feature_selection:
             cfg["allowed_features"] = [int(f) for f in keep]
+        if eval_era is not None and eval_set is not None:
+            era = np.asarray(_interop.to_numpy(eval_era)).ravel()
+            if len(era) != len(np.asarray(eval_set[1])):
+                raise ValueError("eval_era must have one id per eval_set row")
+            cfg["valid_eras"] = np.unique(era, return_inverse=True)[1].astype(int).tolist()
+        if ds is not None and ds.feature_names and getattr(self, "feature_names_in_", None) is None:
+            self.feature_names_in_ = np.asarray(ds.feature_names, dtype=object)
         y = self._encode_labels(y)
         if eval_set is not None and self.classes_ is not None and len(self.classes_) > 0:
             ev = eval_set if not isinstance(eval_set, list) else eval_set[0]
@@ -327,7 +623,10 @@ class _BaseBooster:
                 init_model.save_model(init_path)
                 cfg["init_model"] = init_path
         try:
-            self._handle = _core.train(cfg, X, y, eval_set, sample_weight)
+            self._handle = _core.train(
+                cfg, X, y, eval_set, sample_weight,
+                objective=self.objective if callable(self.objective) else None,
+                metric=self.metric if callable(self.metric) else None)
         finally:
             if init_path:
                 import os as _os
@@ -340,16 +639,61 @@ class _BaseBooster:
                                    else np.asarray(sorted(int(f) for f in keep)))
         return self
 
-    def _raw_predict(self, X):
+    def _num_trees_for(self, iteration_range):
+        """XGBoost-style iteration_range=(0, n) -> number of trees to use."""
+        if iteration_range is None:
+            return None
+        begin, end = (int(v) for v in iteration_range)
+        if begin != 0:
+            raise ValueError("iteration_range must start at 0")
+        if end < 0:
+            raise ValueError("iteration_range end must be >= 0")
+        # Trees per round: classes (multiclass) or targets (multi-target).
+        k = int(_core._lib.macboost_num_classes(self._handle.ptr)) if self._handle else 1
+        return end * k if end > 0 else None    # (0, 0) means all, as in XGBoost
+
+    def _raw_predict(self, X, iteration_range=None):
         X = _interop.to_numpy(X)
         if getattr(self, "_pymodel", None) is not None:
+            if iteration_range is not None:
+                raise NotImplementedError("iteration_range needs the native core")
             return self._pymodel.predict_raw(np.asarray(X, dtype=np.float32))
         if self._handle is None:
             raise MacBoostError("model is not fitted; call fit() or load_model()")
-        return _core.predict(self._handle, X)
+        return _core.predict(self._handle, X, self._num_trees_for(iteration_range))
+
+    def apply(self, X, iteration_range=None):
+        """Leaf reached in each tree: (n_samples, n_trees) int32, like
+        XGBoost's apply()/pred_leaf. Values are the leaf's position in its
+        tree's node heap (children of node i at 2i+1, 2i+2), unique per leaf
+        within a tree; multiclass trees run round by round, class within
+        round. iteration_range=(0, n) uses the first n rounds."""
+        X = _interop.to_numpy(X)
+        if getattr(self, "_pymodel", None) is not None:
+            if iteration_range is not None:
+                raise NotImplementedError("iteration_range needs the native core")
+            return self._pymodel.apply(np.asarray(X, dtype=np.float32))
+        if self._handle is None:
+            raise MacBoostError("model is not fitted; call fit() or load_model()")
+        return _core.predict_leaf(self._handle, X, self._num_trees_for(iteration_range))
+
+    @property
+    def evals_result_(self):
+        """Validation metric after every boosting round, XGBoost-style:
+        {"validation_0": {metric: [...]}}. Empty when fit had no eval_set.
+        Covers all rounds run, including those after the best iteration
+        that early stopping then removed."""
+        if self._handle is None:
+            return {}
+        name, hist = _core.eval_history(self._handle)
+        if len(hist) == 0:
+            return {}
+        return {"validation_0": {name: [float(v) for v in hist]}}
 
     def _encode_labels(self, y):
-        return np.asarray(y, dtype=np.float32).ravel()
+        y = np.asarray(y, dtype=np.float32)
+        # (n, K) with K > 1: multi-target, one tree per target per round.
+        return y if y.ndim == 2 and y.shape[1] > 1 else y.ravel()
 
     def _transform_labels(self, y):
         return y
@@ -514,17 +858,23 @@ class MacBoostRegressor(_SkRegressor, _BaseBooster, _SkBase):
     _objective = "regression"
     _estimator_type = "regressor"
 
-    def predict(self, X):
+    def predict(self, X, iteration_range=None):
+        """iteration_range=(0, n): use only the first n boosting rounds."""
         wrap = _interop.wrapper_for(X)
-        if getattr(self, "_pymodel", None) is not None:
+        if getattr(self, "_pymodel", None) is not None and iteration_range is None:
             return wrap(self._pymodel.predict(
                 np.asarray(_interop.to_numpy(X), dtype=np.float32)))
-        return wrap(self._raw_predict(X))
+        return wrap(self._raw_predict(X, iteration_range))
 
     def score(self, X, y):
         """R^2, per the scikit-learn regressor contract."""
-        y = np.asarray(_interop.to_numpy(y), dtype=np.float64).ravel()
+        y = np.asarray(_interop.to_numpy(y), dtype=np.float64)
         pred = np.asarray(_interop.to_numpy(self.predict(X)), dtype=np.float64)
+        if y.ndim == 2 and y.shape[1] > 1:         # multi-target: mean R^2 over targets
+            ss_res = ((y - pred) ** 2).sum(axis=0)
+            ss_tot = ((y - y.mean(axis=0)) ** 2).sum(axis=0)
+            return float(np.mean(np.where(ss_tot > 0, 1.0 - ss_res / np.where(ss_tot > 0, ss_tot, 1), 0.0)))
+        y = y.ravel()
         ss_res = float(np.sum((y - pred) ** 2))
         ss_tot = float(np.sum((y - y.mean()) ** 2))
         return 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
@@ -550,19 +900,20 @@ class MacBoostClassifier(_SkClassifier, _BaseBooster, _SkBase):
         lookup = {c: i for i, c in enumerate(self.classes_)}
         return np.asarray([lookup[v] for v in y], dtype=np.float32)
 
-    def _proba_np(self, X):
-        raw = self._raw_predict(X).astype(np.float64)
+    def _proba_np(self, X, iteration_range=None):
+        raw = self._raw_predict(X, iteration_range).astype(np.float64)
         if raw.ndim == 2:                       # multiclass softmax
             e = np.exp(raw - raw.max(axis=1, keepdims=True))
             return e / e.sum(axis=1, keepdims=True)
         p = 1.0 / (1.0 + np.exp(-raw))
         return np.column_stack([1 - p, p])
 
-    def predict_proba(self, X):
-        return _interop.wrapper_for(X)(self._proba_np(X))
+    def predict_proba(self, X, iteration_range=None):
+        """iteration_range=(0, n): use only the first n boosting rounds."""
+        return _interop.wrapper_for(X)(self._proba_np(X, iteration_range))
 
-    def predict(self, X):
-        idx = np.argmax(self._proba_np(X), axis=1)
+    def predict(self, X, iteration_range=None):
+        idx = np.argmax(self._proba_np(X, iteration_range), axis=1)
         classes = self.classes_ if self.classes_ is not None else np.array([0, 1])
         out = classes[idx]
         return _interop.wrapper_for(X)(out) if out.dtype.kind in "biuf" else out
@@ -595,3 +946,123 @@ class MacBoostClassifier(_SkClassifier, _BaseBooster, _SkBase):
         """Accuracy, per the scikit-learn classifier contract."""
         pred = _interop.to_numpy(self.predict(X))
         return float(np.mean(pred == np.asarray(_interop.to_numpy(y)).ravel()))
+
+
+def _group_sizes(group, qid, n, what):
+    """XGBRanker-style query groups -> sizes. qid must be sorted (rows of a
+    query contiguous), as XGBoost requires."""
+    if group is not None and qid is not None:
+        raise ValueError(f"{what}: pass group or qid, not both")
+    if group is not None:
+        sizes = np.asarray(group, dtype=np.int64).ravel()
+    elif qid is not None:
+        q = np.asarray(_interop.to_numpy(qid)).ravel()
+        if len(q) != n:
+            raise ValueError(f"{what}: qid has {len(q)} entries, X has {n} rows")
+        if len(q) > 1 and np.any(q[1:] < q[:-1]):
+            raise ValueError(f"{what}: qid must be sorted (rows of a query contiguous)")
+        _, sizes = np.unique(q, return_counts=True)
+    else:
+        return None
+    if np.any(sizes <= 0) or sizes.sum() != n:
+        raise ValueError(f"{what}: group sizes must be positive and sum to {n}")
+    return [int(v) for v in sizes]
+
+
+class MacBoostRanker(_BaseBooster, _SkBase):
+    """Learning to rank, XGBoost LambdaMART semantics ("topk" pair method):
+    objective "rank:ndcg" (default), "rank:pairwise" or "rank:map". Fit with
+    query groups as group sizes or a sorted qid array (XGBRanker API);
+    sample_weight is one weight per group. predict() returns raw scores.
+    Default metric ndcg@k (map@k for rank:map), higher is better; set
+    metric="ndcg@10" etc. for another cut-off."""
+    _objective = "rank:ndcg"
+    _estimator_type = "ranker"
+    _RANK_PARAMS = ("lambdarank_num_pair_per_sample", "lambdarank_pair_method",
+                    "ndcg_exp_gain", "lambdarank_score_normalization",
+                    "lambdarank_normalization")
+
+    def __init__(self, objective="rank:ndcg", lambdarank_num_pair_per_sample=None,
+                 lambdarank_pair_method="topk", ndcg_exp_gain=True,
+                 lambdarank_score_normalization=True, lambdarank_normalization=True,
+                 **kwargs):
+        super().__init__(objective=objective, **kwargs)
+        self.lambdarank_num_pair_per_sample = lambdarank_num_pair_per_sample
+        self.lambdarank_pair_method = lambdarank_pair_method
+        self.ndcg_exp_gain = ndcg_exp_gain
+        self.lambdarank_score_normalization = lambdarank_score_normalization
+        self.lambdarank_normalization = lambdarank_normalization
+
+    def get_params(self, deep=True):
+        out = super().get_params(deep)
+        out.update({k: getattr(self, k) for k in self._RANK_PARAMS})
+        return out
+
+    def set_params(self, **params):
+        rank = {k: params.pop(k) for k in list(params) if k in self._RANK_PARAMS}
+        for k, v in rank.items():
+            setattr(self, k, v)
+        return super().set_params(**params)
+
+    def _config(self, early_stopping_rounds, eval_every):
+        cfg = super()._config(early_stopping_rounds, eval_every)
+        m = cfg.get("metric")
+        if isinstance(m, str) and "@" in m:
+            name, k = m.split("@", 1)
+            cfg["metric"], cfg["eval_at"] = name, int(k)
+        if self.lambdarank_num_pair_per_sample is not None:
+            cfg["lambdarank_num_pair_per_sample"] = int(self.lambdarank_num_pair_per_sample)
+        cfg["lambdarank_pair_method"] = str(self.lambdarank_pair_method)
+        cfg["ndcg_exp_gain"] = bool(self.ndcg_exp_gain)
+        cfg["lambdarank_score_normalization"] = bool(self.lambdarank_score_normalization)
+        cfg["lambdarank_normalization"] = bool(self.lambdarank_normalization)
+        return cfg
+
+    def fit(self, X, y=None, *, group=None, qid=None, sample_weight=None, eval_set=None,
+            eval_group=None, eval_qid=None, eval_sample_weight=None,
+            early_stopping_rounds=None, eval_every=0, init_model=None):
+        if isinstance(X, Dataset):
+            y = X.label if y is None else y
+            if group is None and qid is None:
+                group = X.group
+        else:
+            X = _interop.to_numpy(X)
+        y = _interop.to_numpy(y)
+        extra = {}
+        sizes = _group_sizes(group, qid, len(y), "training set")
+        if sizes is not None:
+            extra["group"] = sizes
+        if sample_weight is not None:
+            extra["group_weights"] = [float(v) for v in np.asarray(sample_weight).ravel()]
+        if isinstance(eval_set, list):
+            if len(eval_set) != 1:
+                raise ValueError("only a single eval_set is supported")
+            eval_set = eval_set[0]
+        if eval_set is not None:
+            unpack = lambda v: v[0] if isinstance(v, (list, tuple)) and len(v) == 1 else v
+            ev = eval_set if isinstance(eval_set, Dataset) else tuple(eval_set)
+            if isinstance(ev, Dataset) or isinstance(ev[0], Dataset):
+                vd = ev if isinstance(ev, Dataset) else ev[0]
+                if eval_group is None and eval_qid is None:
+                    eval_group = vd.group
+            _, yv, _ = _dataset_eval(ev)
+            vs = _group_sizes(unpack(eval_group), unpack(eval_qid), len(yv), "eval_set")
+            if vs is not None:
+                extra["valid_group"] = vs
+            if eval_sample_weight is not None:
+                extra["valid_group_weights"] = [
+                    float(v) for v in np.asarray(unpack(eval_sample_weight)).ravel()]
+        self._fit_extra = extra
+        try:
+            return super().fit(X, y, eval_set=eval_set,
+                               early_stopping_rounds=early_stopping_rounds,
+                               eval_every=eval_every, init_model=init_model)
+        finally:
+            self._fit_extra = None
+
+    def _encode_labels(self, y):
+        return np.asarray(y, dtype=np.float32).ravel()
+
+    def predict(self, X, iteration_range=None):
+        """Raw ranking scores (higher ranks first)."""
+        return _interop.wrapper_for(X)(self._raw_predict(X, iteration_range))

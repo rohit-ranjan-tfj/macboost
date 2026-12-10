@@ -291,9 +291,9 @@ def to_xgboost_dict(model):
             "learner_model_param": {
                 "base_score": _NEUTRAL_BASE[obj_name],
                 "boost_from_average": "1",
-                "num_class": str(k if k > 1 else 0),
+                "num_class": str(k if k > 1 and int(m["objective"]) == 7 else 0),
                 "num_feature": str(num_features),
-                "num_target": "1",
+                "num_target": str(k if int(m["objective"]) != 7 else 1),
             },
             "objective": {"name": obj_name, **obj_param},
         },

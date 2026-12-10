@@ -28,6 +28,10 @@ def _find_library() -> str:
 
 _c_char_pp = ctypes.POINTER(ctypes.c_char_p)
 _f32_p = ctypes.POINTER(ctypes.c_float)
+# Custom objective / metric callbacks (macboost_train_ex).
+_GRAD_FN = ctypes.CFUNCTYPE(ctypes.c_int32, _f32_p, ctypes.c_int64, _f32_p, _f32_p)
+_METRIC_FN = ctypes.CFUNCTYPE(ctypes.c_int32, _f32_p, ctypes.c_int64,
+                              ctypes.POINTER(ctypes.c_double))
 
 _lib_instance = None
 
@@ -79,6 +83,51 @@ def _configure(_lib):
     _lib.macboost_predict.argtypes = [
         ctypes.c_void_p, _f32_p, ctypes.c_int64, ctypes.c_int64, _f32_p, _c_char_pp,
     ]
+    # Fork additions: optional, so these bindings still load older builds
+    # (e.g. older builds) that lack them.
+    if hasattr(_lib, "macboost_train_ex"):
+        _lib.macboost_train_ex.restype = ctypes.c_void_p
+        _lib.macboost_train_ex.argtypes = [
+            ctypes.c_char_p, _f32_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int32,
+            _f32_p, _f32_p, _f32_p, ctypes.c_int64, _f32_p,
+            _GRAD_FN, _METRIC_FN, _c_char_pp,
+        ]
+    if hasattr(_lib, "macboost_dataset_create"):
+        _vp = ctypes.c_void_p
+        _lib.macboost_dataset_create.restype = _vp
+        _lib.macboost_dataset_create.argtypes = [ctypes.c_char_p, _vp, ctypes.c_int64,
+                                                 ctypes.c_int64, ctypes.c_int32, ctypes.c_int32,
+                                                 _vp, _c_char_pp]
+        _lib.macboost_dataset_free.restype = None
+        _lib.macboost_dataset_free.argtypes = [_vp]
+        _lib.macboost_dataset_shape.restype = None
+        _lib.macboost_dataset_shape.argtypes = [_vp, ctypes.POINTER(ctypes.c_int64)]
+        _lib.macboost_dataset_shares_binning.restype = ctypes.c_int32
+        _lib.macboost_dataset_shares_binning.argtypes = [_vp, _vp]
+        _lib.macboost_dataset_subset.restype = _vp
+        _lib.macboost_dataset_subset.argtypes = [_vp, ctypes.POINTER(ctypes.c_int64),
+                                                 ctypes.c_int64, _c_char_pp]
+        _lib.macboost_train_binned.restype = _vp
+        _lib.macboost_train_binned.argtypes = [ctypes.c_char_p, _vp, _f32_p, _f32_p, _vp,
+                                               _f32_p, ctypes.c_int64, _f32_p,
+                                               _GRAD_FN, _METRIC_FN, _c_char_pp]
+    if hasattr(_lib, "macboost_predict_n"):
+        _lib.macboost_predict_n.restype = ctypes.c_int32
+        _lib.macboost_predict_n.argtypes = [
+            ctypes.c_void_p, _f32_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+            _f32_p, _c_char_pp,
+        ]
+    if hasattr(_lib, "macboost_predict_leaf"):
+        _lib.macboost_predict_leaf.restype = ctypes.c_int64
+        _lib.macboost_predict_leaf.argtypes = [
+            ctypes.c_void_p, _f32_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int32), _c_char_pp,
+        ]
+    if hasattr(_lib, "macboost_eval_history"):
+        _lib.macboost_eval_history.restype = ctypes.c_int64
+        _lib.macboost_eval_history.argtypes = [ctypes.c_void_p, _f32_p, ctypes.c_int64]
+        _lib.macboost_eval_metric.restype = ctypes.c_void_p   # char* we must free ourselves
+        _lib.macboost_eval_metric.argtypes = [ctypes.c_void_p]
     _lib.macboost_save.restype = ctypes.c_int32
     _lib.macboost_save.argtypes = [ctypes.c_void_p, ctypes.c_char_p, _c_char_pp]
     _lib.macboost_load.restype = ctypes.c_void_p
@@ -154,23 +203,132 @@ class _Handle:
         return from_bytes(blob)
 
 
-def train(config: dict, X, y, eval_set=None, sample_weight=None) -> _Handle:
-    # Row-major fast path: numpy's native layout goes straight through the
-    # ABI with no transpose copy (the core strides over it during binning).
-    # Warm starts still need the feature-major layout for seed predictions.
-    if "init_model" in config:
+def _grad_callback(objective, y_true, errors):
+    """Wrap obj(y_true, y_pred) -> (grad, hess) as a C callback. y_pred are
+    raw scores (margins). Exceptions are kept in `errors` and re-raised by
+    train() once the native call returns."""
+    def cb(p, n, g, h):
+        try:
+            preds = np.ctypeslib.as_array(p, shape=(n,)).copy()
+            grad, hess = objective(y_true, preds)
+            for name, arr, out in (("grad", grad, g), ("hess", hess, h)):
+                a = np.asarray(arr, dtype=np.float32).ravel()
+                if a.shape[0] != n:
+                    raise ValueError(f"custom objective returned {a.shape[0]} {name} "
+                                     f"values for {n} rows")
+                np.ctypeslib.as_array(out, shape=(n,))[:] = a
+            return 0
+        except BaseException as e:          # noqa: BLE001 — re-raised in train()
+            errors.append(e)
+            return 1
+    return _GRAD_FN(cb)
+
+
+def _metric_callback(metric, y_true, errors):
+    """Wrap metric(y_true, y_pred) -> float (lower is better). Multiclass
+    y_pred arrives as an (n, K) array of raw scores."""
+    rows = y_true.shape[0]
+
+    def cb(p, n, out):
+        try:
+            preds = np.ctypeslib.as_array(p, shape=(n,)).copy()
+            if n != rows:
+                preds = preds.reshape(n // rows, rows).T
+            out[0] = float(metric(y_true, preds))
+            return 0
+        except BaseException as e:          # noqa: BLE001 — re-raised in train()
+            errors.append(e)
+            return 1
+    return _METRIC_FN(cb)
+
+
+class _DSHandle:
+    """Owns a native binned dataset (bin once, train many) and frees it on GC."""
+
+    def __init__(self, ptr: int):
+        self.ptr = ptr
+        shape = (ctypes.c_int64 * 3)()
+        _lib.macboost_dataset_shape(ptr, shape)
+        self.rows, self.cols, self.num_bins = int(shape[0]), int(shape[1]), int(shape[2])
+
+    def __del__(self):
+        if getattr(self, "ptr", None):
+            _lib.macboost_dataset_free(self.ptr)
+            self.ptr = None
+
+    def shares_binning(self, other: "_DSHandle") -> bool:
+        return bool(_lib.macboost_dataset_shares_binning(self.ptr, other.ptr))
+
+
+_DTYPES = {np.dtype(np.float32): 0, np.dtype(np.uint8): 1, np.dtype(np.int8): 2}
+
+
+def dataset_create(config: dict, X, reference: "_DSHandle | None" = None) -> _DSHandle:
+    """Bin X once. float input -> float32; uint8 / int8 stay 8-bit codes (never
+    widened). Row-major input is read in place (zero-copy when page-aligned)."""
+    if not hasattr(_lib, "macboost_dataset_create"):
+        raise MacBoostError("this native build has no Dataset support")
+    a = np.asarray(X)
+    if a.ndim != 2:
+        raise ValueError(f"X must be 2-dimensional, got shape {a.shape}")
+    if a.dtype not in (np.uint8, np.int8):
+        a = a.astype(np.float32, copy=False)
+    a = np.ascontiguousarray(a)
+    rows, cols = a.shape
+    err = ctypes.c_char_p()
+    ptr = _lib.macboost_dataset_create(
+        json.dumps(config).encode(), a.ctypes.data_as(ctypes.c_void_p), rows, cols, 1,
+        _DTYPES[a.dtype], reference.ptr if reference is not None else None, ctypes.byref(err))
+    if not ptr:
+        raise MacBoostError(_take_error(err))
+    return _DSHandle(ptr)
+
+
+def dataset_subset(ds: _DSHandle, rows) -> _DSHandle:
+    idx = np.ascontiguousarray(np.asarray(rows, dtype=np.int64).ravel())
+    err = ctypes.c_char_p()
+    ptr = _lib.macboost_dataset_subset(ds.ptr, idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                                       len(idx), ctypes.byref(err))
+    if not ptr:
+        raise MacBoostError(_take_error(err))
+    return _DSHandle(ptr)
+
+
+def train(config: dict, X, y, eval_set=None, sample_weight=None,
+          objective=None, metric=None) -> _Handle:
+    """objective: callable(y_true, y_pred) -> (grad, hess), y_pred raw scores.
+    metric: callable(y_true, y_pred) -> float on the eval set, lower is better.
+    X may be a binned dataset (_DSHandle); so may the eval_set's X, if it was
+    built with reference = X."""
+    binned = isinstance(X, _DSHandle)
+    if binned:
+        Xf, rows, cols, layout = None, X.rows, X.cols, 1
+    elif "init_model" in config:
+        # Warm starts need the feature-major layout for seed predictions.
         Xf, rows, cols = _feature_major(X)
         layout = 0
     else:
+        # Row-major fast path: numpy's native layout goes straight through the
+        # ABI with no transpose copy (the core strides over it during binning).
         a = np.asarray(X, dtype=np.float32)
         if a.ndim != 2:
             raise ValueError(f"X must be 2-dimensional, got shape {a.shape}")
         Xf = np.ascontiguousarray(a)          # no-op if already C-contiguous f32
         rows, cols = a.shape
         layout = 1
-    ya = np.ascontiguousarray(np.asarray(y, dtype=np.float32).ravel())
-    if ya.shape[0] != rows:
-        raise ValueError(f"y has {ya.shape[0]} rows, X has {rows}")
+    y2 = np.asarray(y, dtype=np.float32)
+    n_target = 1
+    if y2.ndim == 2 and y2.shape[1] > 1 and config.get("objective") != "multiclass":
+        # Multi-target: the core takes labels target-major.
+        n_target = y2.shape[1]
+        if y2.shape[0] != rows:
+            raise ValueError(f"y has {y2.shape[0]} rows, X has {rows}")
+        config = dict(config, num_target=n_target)
+        ya = np.ascontiguousarray(y2.T).ravel()
+    else:
+        ya = np.ascontiguousarray(y2.ravel())
+        if ya.shape[0] != rows:
+            raise ValueError(f"y has {ya.shape[0]} rows, X has {rows}")
     w_ptr = None
     if sample_weight is not None:
         wa = np.ascontiguousarray(np.asarray(sample_weight, dtype=np.float32).ravel())
@@ -178,22 +336,59 @@ def train(config: dict, X, y, eval_set=None, sample_weight=None) -> _Handle:
             raise ValueError(f"sample_weight has {wa.shape[0]} rows, X has {rows}")
         w_ptr = _f32(wa)
 
-    xv_ptr, yv_ptr, vrows = None, None, 0
+    xv_ptr, yv_ptr, vrows, yva, vds = None, None, 0, None, None
     if eval_set is not None:
         Xv, yv = eval_set
-        Xvf, vrows, vcols = _feature_major(Xv)
-        if vcols != cols:
-            raise ValueError("eval_set feature count differs from X")
-        yva = np.ascontiguousarray(np.asarray(yv, dtype=np.float32).ravel())
-        if yva.shape[0] != vrows:
-            raise ValueError("eval_set X/y row mismatch")
-        xv_ptr, yv_ptr = _f32(Xvf), _f32(yva)
+        if isinstance(Xv, _DSHandle):
+            if not binned or not X.shares_binning(Xv):
+                raise ValueError("a binned eval set must be built with reference= the training "
+                                 "Dataset")
+            vds, vrows = Xv, Xv.rows
+        else:
+            Xvf, vrows, vcols = _feature_major(Xv)
+            if vcols != cols:
+                raise ValueError("eval_set feature count differs from X")
+            xv_ptr = _f32(Xvf)
+        yv2 = np.asarray(yv, dtype=np.float32)
+        if n_target > 1:
+            if yv2.shape != (vrows, n_target):
+                raise ValueError(f"eval_set y must be ({vrows}, {n_target}), got {yv2.shape}")
+            yva = np.ascontiguousarray(yv2.T).ravel()
+        else:
+            yva = np.ascontiguousarray(yv2.ravel())
+            if yva.shape[0] != vrows:
+                raise ValueError("eval_set X/y row mismatch")
+        yv_ptr = _f32(yva)
 
     err = ctypes.c_char_p()
-    ptr = _lib.macboost_train(
-        json.dumps(config).encode(), _f32(Xf), rows, cols, layout, _f32(ya), w_ptr,
-        xv_ptr, vrows, yv_ptr, ctypes.byref(err),
-    )
+    errors: list = []
+    if metric is not None and yva is None:
+        raise ValueError("a custom eval metric needs an eval_set")
+    # Keep the ctypes callback objects alive for the whole native call.
+    gcb = _grad_callback(objective, ya.copy(), errors) if objective else _GRAD_FN()
+    mcb = (_metric_callback(metric, yv2.copy() if n_target > 1 else yva.copy(), errors)
+           if metric else _METRIC_FN())          # multi-target: y_true is (n, K)
+    if metric is not None:
+        config = dict(config, custom_metric_name=getattr(metric, "__name__", "custom"))
+    cfg = json.dumps(config).encode()
+    if binned:
+        ptr = _lib.macboost_train_binned(cfg, X.ptr, _f32(ya), w_ptr,
+                                         vds.ptr if vds is not None else None,
+                                         xv_ptr, vrows, yv_ptr, gcb, mcb, ctypes.byref(err))
+    elif objective is None and metric is None:
+        ptr = _lib.macboost_train(cfg, _f32(Xf), rows, cols, layout, _f32(ya), w_ptr,
+                                  xv_ptr, vrows, yv_ptr, ctypes.byref(err))
+    else:
+        if not hasattr(_lib, "macboost_train_ex"):
+            raise MacBoostError("this native build has no custom objective/metric support")
+        ptr = _lib.macboost_train_ex(cfg, _f32(Xf), rows, cols, layout, _f32(ya), w_ptr,
+                                     xv_ptr, vrows, yv_ptr, gcb, mcb, ctypes.byref(err))
+    if errors:                          # the user's own exception wins
+        if ptr:
+            _lib.macboost_free(ptr)
+        else:
+            _take_error(err)                # frees the native message
+        raise errors[0]
     if not ptr:
         raise MacBoostError(_take_error(err))
     return _Handle(ptr)
@@ -229,13 +424,37 @@ def select_features(config: dict, X, y, sample_weight=None,
     return hits, decision, ratio
 
 
-def predict(handle: _Handle, X) -> np.ndarray:
+def predict_leaf(handle: _Handle, X, num_trees: int | None = None) -> np.ndarray:
+    """(rows, trees) int32 leaf heap indices."""
+    if not hasattr(_lib, "macboost_predict_leaf"):
+        raise MacBoostError("this native build has no leaf prediction")
+    Xf, rows, cols = _feature_major(X)
+    total = _lib.macboost_num_trees(handle.ptr)
+    T = total if num_trees is None else min(int(num_trees), total)
+    out = np.empty(rows * T, dtype=np.int32)
+    err = ctypes.c_char_p()
+    got = _lib.macboost_predict_leaf(handle.ptr, _f32(Xf), rows, cols,
+                                     -1 if num_trees is None else int(num_trees),
+                                     out.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                                     ctypes.byref(err))
+    if got < 0:
+        raise MacBoostError(_take_error(err))
+    return out.reshape(rows, T)
+
+
+def predict(handle: _Handle, X, num_trees: int | None = None) -> np.ndarray:
+    """num_trees: use only the first that many trees (None = all)."""
     Xf, rows, cols = _feature_major(X)
     k = _lib.macboost_num_classes(handle.ptr)
     out = np.empty(rows * k, dtype=np.float32)
     err = ctypes.c_char_p()
-    rc = _lib.macboost_predict(handle.ptr, _f32(Xf), rows, cols, _f32(out),
-                               ctypes.byref(err))
+    if num_trees is None and not hasattr(_lib, "macboost_predict_n"):
+        rc = _lib.macboost_predict(handle.ptr, _f32(Xf), rows, cols, _f32(out),
+                                   ctypes.byref(err))
+    else:
+        rc = _lib.macboost_predict_n(handle.ptr, _f32(Xf), rows, cols,
+                                     -1 if num_trees is None else int(num_trees),
+                                     _f32(out), ctypes.byref(err))
     if rc != 0:
         raise MacBoostError(_take_error(err))
     return out.reshape(rows, k) if k > 1 else out
@@ -303,6 +522,21 @@ def warnings_of(handle: _Handle) -> list[str]:
     text = ctypes.string_at(ptr).decode()
     _lib.macboost_free_string(ctypes.cast(ptr, ctypes.c_char_p))
     return text.splitlines()
+
+
+def eval_history(handle: _Handle) -> tuple[str, np.ndarray]:
+    """(metric name, validation metric after each boosting round)."""
+    if not hasattr(_lib, "macboost_eval_history"):
+        return "", np.empty(0, dtype=np.float32)
+    n = _lib.macboost_eval_history(handle.ptr, None, 0)
+    out = np.empty(max(n, 0), dtype=np.float32)
+    if n > 0:
+        _lib.macboost_eval_history(handle.ptr, _f32(out), n)
+    ptr = _lib.macboost_eval_metric(handle.ptr)
+    name = ctypes.string_at(ptr).decode() if ptr else ""
+    if ptr:
+        _lib.macboost_free_string(ctypes.cast(ptr, ctypes.c_char_p))
+    return name, out
 
 
 def num_trees(handle: _Handle) -> int:

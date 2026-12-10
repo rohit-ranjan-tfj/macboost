@@ -28,16 +28,19 @@ final class MetalEngine {
     let device: MTLDevice
     let queue: MTLCommandQueue
     private var pipelines: [String: MTLComputePipelineState] = [:]
+    /// Non-nil when MACBOOST_PROFILE is set: per-kernel GPU timing.
+    let profiler: KernelProfiler?
 
     static let kernelNames = [
-        "bin_data", "compute_gradients", "compute_gradients_multiclass", "quantize_gradients", "iota",
-        "build_histograms", "subtract_histograms", "find_splits",
+        "bin_data", "bin_codes", "gather_rows", "compute_gradients", "compute_gradients_multiclass", "rank_order", "rank_chunk_sort", "rank_from_chunks", "rank_map_prefix", "rank_lambdas", "rank_group_factor", "rank_apply", "quantize_gradients", "iota",
+        "check_exact_bins", "build_histograms", "build_histograms_precise", "build_histograms4",
+        "build_histograms4_precise", "finalize_histograms", "compact_bins", "compact_bins4", "subtract_histograms", "find_splits", "find_splits_simd",
         "init_tree", "decide_splits", "final_leaves", "find_splits_cat",
         "route_samples", "predict_tree_binned", "predict_forest", "gpu_treeshap", "copy_cover", "assign_leaves", "debug_bounds",
         "goss_grad_hist", "goss_threshold", "goss_select", "goss_finalize",
-        "shadow_bins", "zero_buffer", "zero_built",
+        "shadow_bins", "zero_buffer", "copy_floats",
         "partition_count", "partition_scan", "partition_scatter", "subtract_slot",
-        "copy_region", "zero_slot", "leaf_reset", "leaf_init", "leaf_pick_apply", "leaf_step",
+        "copy_region", "leaf_reset", "leaf_init", "leaf_pick_apply", "leaf_step",
     ]
 
     init() throws {
@@ -47,6 +50,7 @@ final class MetalEngine {
             throw MacBoostError.internalError("makeCommandQueue failed")
         }
         queue = q
+        profiler = KernelProfiler.fromEnvironment(device: dev)
 
         let opts = MTLCompileOptions()
         opts.mathMode = .fast
@@ -91,7 +95,7 @@ final class MetalEngine {
                      buffers: [MTLBuffer], params: P,
                      grid: MTLSize, threadgroup: MTLSize,
                      threadgroupGrid: Bool = false, offsets: [Int]? = nil) {
-        let enc = cb.makeComputeCommandEncoder()!
+        let enc = computeEncoder(cb, name)
         enc.setComputePipelineState(pipeline(name))
         for (i, b) in buffers.enumerated() { enc.setBuffer(b, offset: offsets?[i] ?? 0, index: i) }
         var p = params
@@ -110,7 +114,7 @@ final class MetalEngine {
                              buffers: [MTLBuffer], params: P,
                              indirect: MTLBuffer, threadgroup: MTLSize,
                              offsets: [Int]? = nil) {
-        let enc = cb.makeComputeCommandEncoder()!
+        let enc = computeEncoder(cb, name)
         enc.setComputePipelineState(pipeline(name))
         for (i, b) in buffers.enumerated() { enc.setBuffer(b, offset: offsets?[i] ?? 0, index: i) }
         var p = params
@@ -126,18 +130,22 @@ final class MetalEngine {
     /// training). Indirect dispatch arguments must be written in an
     /// EARLIER encoder than the one consuming them — group accordingly.
     func beginCompute(_ cb: MTLCommandBuffer) -> ComputeEncoding {
-        ComputeEncoding(engine: self, enc: cb.makeComputeCommandEncoder()!)
+        ComputeEncoding(engine: self, cb: cb)
+    }
+
+    func computeEncoder(_ cb: MTLCommandBuffer, _ name: String) -> MTLComputeCommandEncoder {
+        profiler?.computeEncoder(cb, name) ?? cb.makeComputeCommandEncoder()!
     }
 
     func fillZero(_ cb: MTLCommandBuffer, _ buffer: MTLBuffer, length: Int) {
-        let blit = cb.makeBlitCommandEncoder()!
+        let blit = profiler?.blitEncoder(cb, "blit_fill") ?? cb.makeBlitCommandEncoder()!
         blit.fill(buffer: buffer, range: 0..<length, value: 0)
         blit.endEncoding()
     }
 
     func copyBuffer(_ cb: MTLCommandBuffer, from src: MTLBuffer, srcOffset: Int,
                     to dst: MTLBuffer, dstOffset: Int, length: Int) {
-        let blit = cb.makeBlitCommandEncoder()!
+        let blit = profiler?.blitEncoder(cb, "blit_copy") ?? cb.makeBlitCommandEncoder()!
         blit.copy(from: src, sourceOffset: srcOffset, to: dst,
                   destinationOffset: dstOffset, size: length)
         blit.endEncoding()
@@ -147,19 +155,27 @@ final class MetalEngine {
 /// One live compute encoder shared across a dependent chain of dispatches.
 /// A buffer-scope memory barrier is inserted before every dispatch after
 /// the first, so sequential semantics match the one-encoder-per-dispatch
-/// encoding this replaces.
+/// encoding this replaces. In profile mode each dispatch gets its own
+/// (timestamped) encoder instead.
 final class ComputeEncoding {
     private let engine: MetalEngine
-    let enc: MTLComputeCommandEncoder
+    private let cb: MTLCommandBuffer
+    private var enc: MTLComputeCommandEncoder!
     private var first = true
 
-    init(engine: MetalEngine, enc: MTLComputeCommandEncoder) {
+    init(engine: MetalEngine, cb: MTLCommandBuffer) {
         self.engine = engine
-        self.enc = enc
+        self.cb = cb
+        if engine.profiler == nil { enc = cb.makeComputeCommandEncoder()! }
     }
 
     private func prepare(_ name: String, _ buffers: [MTLBuffer]) {
-        if !first { enc.memoryBarrier(scope: .buffers) }
+        if let profiler = engine.profiler {
+            enc?.endEncoding()
+            enc = profiler.computeEncoder(cb, name)
+        } else if !first {
+            enc.memoryBarrier(scope: .buffers)
+        }
         first = false
         enc.setComputePipelineState(engine.pipeline(name))
         for (i, b) in buffers.enumerated() { enc.setBuffer(b, offset: 0, index: i) }
@@ -200,5 +216,12 @@ final class ComputeEncoding {
                  threadgroup: MTLSize(width: 256, height: 1, depth: 1))
     }
 
-    func end() { enc.endEncoding() }
+    func end() {
+        if engine.profiler != nil {
+            enc?.endEncoding()
+            enc = nil
+        } else {
+            enc.endEncoding()
+        }
+    }
 }

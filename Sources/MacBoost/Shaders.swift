@@ -19,6 +19,12 @@
 //    samplesPerGroup = 4096: count <= 4096 < 2^13, hess <= 4096*127 < 2^19,
 //    grad <= 4096*32767 < 2^31. Device histograms stay float (dequantised
 //    on flush), so split search and host code are precision-agnostic.
+//  - Fork: 7-bit hessians are exact only when every row's hessian is the
+//    same (L2/MAE/Huber/quantile, unweighted, no GOSS). Otherwise the host
+//    selects the PRECISE variant: per sample uint2(qg, qh) with an 18-bit
+//    grad (GQ_PRECISE) and a 20-bit hess, threadgroup hess and count in
+//    separate words (3 atomics per sample-feature instead of 2). Bounds:
+//    hess <= 4096 * (2^20 - 1) < 2^32.
 //  - Histograms are [node][feature][bin][3] float32: (grad, hess, count).
 //  - Tree nodes use implicit heap indexing: children of n are 2n+1 / 2n+2.
 //  - NodeSplit.flags: bit0 = missing values go left, bit1 = categorical
@@ -33,6 +39,18 @@ using namespace metal;
 #define TILE_F 8
 #define FLAG_DEFAULT_LEFT 1u
 #define FLAG_CATEGORICAL  2u
+
+// Multi-group accumulator entry, 5 words, every add fire-and-forget (no
+// returned value, so no carry handling): each per-group sum v is split as
+// v = hi * 65536 + lo with lo = v & 0xFFFF, hi = v >> 16 (arithmetic).
+//   [0] grad lo   [1] grad hi (signed)   [2] hess lo   [3] hess hi   [4] count
+// A lo word gains < 2^16 per group, so it cannot wrap below 2^16 groups per
+// node (= 2^28 rows, checked on the host); finalize recombines exactly.
+#define ACC_WORDS 5
+
+inline void acc_add(device atomic_uint *w, uint v) {
+    if (v != 0u) atomic_fetch_add_explicit(w, v, memory_order_relaxed);
+}
 
 inline ulong bin_index(uint f, uint i, uint numSamples) {
     return (ulong)(f >> 3) * numSamples * TILE_F + (ulong)i * TILE_F + (f & 7u);
@@ -75,6 +93,63 @@ kernel void bin_data(
     bins[bin_index(f, i, p.numSamples)] = b;
 }
 
+// Exact-bin check (fork): for features binned one value per bin from a
+// subsample (tops[f] = largest sampled value, NaN otherwise), flag any row
+// whose value is not exactly its bin's value (a level the sample missed).
+// 8-bit integer codes -> bins through a per-feature 256-entry table (fork).
+struct CodeBinParams { uint numSamples; uint numFeatures; uint rowStride; uint colStride; };
+kernel void bin_codes(
+    device const uchar *X    [[buffer(0)]],
+    device const uchar *lut  [[buffer(1)]],   // f * 256 + code
+    device uchar       *bins [[buffer(2)]],
+    constant CodeBinParams &p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint i = gid.x, f = gid.y;
+    if (i >= p.numSamples || f >= p.numFeatures) return;
+    uchar c = X[(ulong)i * p.rowStride + (ulong)f * p.colStride];
+    bins[bin_index(f, i, p.numSamples)] = lut[f * 256 + c];
+}
+
+// Row subset of a tiled bin matrix: one 8-byte tile word per (row, tile).
+struct GatherParams { uint srcRows; uint dstRows; uint numTiles; };
+kernel void gather_rows(
+    device const uint2 *src [[buffer(0)]],
+    device uint2       *dst [[buffer(1)]],
+    device const uint  *idx [[buffer(2)]],
+    constant GatherParams &p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint j = gid.x, t = gid.y;
+    if (j >= p.dstRows || t >= p.numTiles) return;
+    dst[(ulong)t * p.dstRows + j] = src[(ulong)t * p.srcRows + idx[j]];
+}
+
+kernel void check_exact_bins(
+    device const float *X         [[buffer(0)]],
+    device const float *edges     [[buffer(1)]],
+    device const float *tops      [[buffer(2)]],
+    device uchar       *inexact   [[buffer(3)]],
+    constant BinParams &p         [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint i = gid.x, f = gid.y;
+    if (i >= p.numSamples || f >= p.numFeatures) return;
+    float top = tops[f];
+    if (isnan(top)) return;
+    float v = X[(ulong)i * p.rowStride + (ulong)f * p.colStride];
+    if (isnan(v)) return;
+    uint dataBins = p.numBins - 1;
+    device const float *e = edges + (ulong)f * (dataBins - 1);
+    uint lo = 0, hi = dataBins - 1;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1;
+        if (v > e[mid]) lo = mid + 1; else hi = mid;
+    }
+    bool ok = lo < dataBins - 1 ? e[lo] == v : v == top;
+    if (!ok) inexact[f] = 1;
+}
+
 // Objectives: 0=l2 1=binary logistic (aux = scale_pos_weight) 2=mae
 // 3=huber (alpha = delta) 4=quantile (alpha) 5=poisson 6=tweedie (aux =
 // variance power). Emits per-sample (g, h) with optional sample weights
@@ -82,7 +157,8 @@ kernel void bin_data(
 // quantisation and histogram kernels read in the same command buffer
 // (dynamic hessian scaling is what lets Poisson/Tweedie/weighted hessians
 // keep full 7-bit precision).
-struct GradParams { uint numSamples; uint objective; float alpha; float aux; uint hasWeights; };
+struct GradParams { uint numSamples; uint objective; float alpha; float aux; uint hasWeights;
+                    uint offset; };   // offset: target k of a multi-target model at k * numSamples
 
 inline void reduce_max_gh(float g, float h, device atomic_uint *maxGH) {
     float mg = simd_max(fabs(g));
@@ -104,7 +180,7 @@ kernel void compute_gradients(
 {
     float g = 0.0f, h = 0.0f;
     if (i < p.numSamples) {
-        float f = preds[i], y = labels[i];
+        float f = preds[p.offset + i], y = labels[p.offset + i];
         switch (p.objective) {
         case 1: {   // binary logistic
             float q = 1.0f / (1.0f + exp(-f));
@@ -169,7 +245,254 @@ kernel void compute_gradients_multiclass(
     reduce_max_gh(g, h, maxGH);
 }
 
-struct QuantParams { uint numSamples; };
+// ---- Learning to rank on the GPU (fork) ----------------------------------
+// XGBoost LambdaMART "topk" gradients, same arithmetic as Ranking.swift
+// (which stays the CPU reference and fallback). Groups are contiguous row
+// ranges [gptr[g], gptr[g+1]); groupOf maps a row (or sorted position) to g.
+struct RankParams { uint numSamples; uint numGroups; uint topK; uint kind;   // 0 pairwise 1 ndcg 2 map
+                    uint expGain; uint scoreNorm; uint normalization; };
+
+// Ranked order per group: score descending, ties in row order (stable),
+// as Ranking.order. Outputs by ranked position t: the row (sorted), its
+// score (sPred) and label (sLabel).
+inline bool rank_before(float sa, uint ia, float sb, uint ib) {
+    return sa > sb || (sa == sb && ia < ib);
+}
+
+// Small groups: rank = #(greater) + #(equal, earlier), O(group size) per row.
+kernel void rank_order(
+    device const float *preds   [[buffer(0)]],
+    device const float *labels  [[buffer(1)]],
+    device const uint  *groupOf [[buffer(2)]],
+    device const uint  *gptr    [[buffer(3)]],
+    device uint        *sorted  [[buffer(4)]],
+    device float       *sPred   [[buffer(5)]],
+    device float       *sLabel  [[buffer(6)]],
+    constant RankParams &p      [[buffer(7)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= p.numSamples) return;
+    uint g = groupOf[i], s = gptr[g], e = gptr[g + 1];
+    float v = preds[i];
+    uint r = 0;
+    for (uint j = s; j < i; ++j) r += preds[j] >= v ? 1u : 0u;
+    for (uint j = i + 1; j < e; ++j) r += preds[j] > v ? 1u : 0u;
+    sorted[s + r] = i; sPred[s + r] = v; sLabel[s + r] = labels[i];
+}
+
+// Large groups, step 1: bitonic-sort each RANK_CHUNK-row chunk of a group
+// (chunks start at the group start) in threadgroup memory. chunks[c] =
+// (start, end) rows; the sorted chunk goes to cScore / cIdx at the same rows.
+#define RANK_CHUNK 2048
+kernel void rank_chunk_sort(
+    device const float *preds  [[buffer(0)]],
+    device const uint2 *chunks [[buffer(1)]],
+    device float       *cScore [[buffer(2)]],
+    device uint        *cIdx   [[buffer(3)]],
+    constant RankParams &p     [[buffer(4)]],
+    uint c   [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint tgn [[threads_per_threadgroup]])
+{
+    threadgroup float ks[RANK_CHUNK];
+    threadgroup uint  ki[RANK_CHUNK];
+    uint2 ch = chunks[c];
+    uint len = ch.y - ch.x, N = 1;
+    while (N < len) N <<= 1;
+    for (uint t = lid; t < N; t += tgn) {
+        bool in = t < len;
+        ks[t] = in ? preds[ch.x + t] : -INFINITY;
+        ki[t] = in ? ch.x + t : 0xFFFFFFFFu;               // padding sorts last
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = 2; k <= N; k <<= 1) {
+        for (uint j = k >> 1; j > 0; j >>= 1) {
+            for (uint t = lid; t < N; t += tgn) {
+                uint o = t ^ j;
+                if (o > t) {
+                    bool up = (t & k) == 0;                     // this run ascends in rank
+                    bool swapIt = up ? rank_before(ks[o], ki[o], ks[t], ki[t])
+                                     : rank_before(ks[t], ki[t], ks[o], ki[o]);
+                    if (swapIt) {
+                        float fs = ks[t]; ks[t] = ks[o]; ks[o] = fs;
+                        uint  fi = ki[t]; ki[t] = ki[o]; ki[o] = fi;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    for (uint t = lid; t < len; t += tgn) { cScore[ch.x + t] = ks[t]; cIdx[ch.x + t] = ki[t]; }
+}
+
+// Large groups, step 2: a row's rank is the number of rows ranked before it
+// in each sorted chunk of its group (binary search per chunk).
+kernel void rank_from_chunks(
+    device const float *preds   [[buffer(0)]],
+    device const float *labels  [[buffer(1)]],
+    device const uint  *groupOf [[buffer(2)]],
+    device const uint  *gptr    [[buffer(3)]],
+    device const float *cScore  [[buffer(4)]],
+    device const uint  *cIdx    [[buffer(5)]],
+    device uint        *sorted  [[buffer(6)]],
+    device float       *sPred   [[buffer(7)]],
+    device float       *sLabel  [[buffer(8)]],
+    constant RankParams &p      [[buffer(9)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= p.numSamples) return;
+    uint g = groupOf[i], s = gptr[g], e = gptr[g + 1];
+    float v = preds[i];
+    uint r = 0;
+    for (uint cs = s; cs < e; cs += RANK_CHUNK) {
+        uint lo = cs, hi = min(cs + RANK_CHUNK, e);         // first not-before in [lo, hi)
+        while (lo < hi) {
+            uint m = (lo + hi) >> 1;
+            if (rank_before(cScore[m], cIdx[m], v, i)) lo = m + 1; else hi = m;
+        }
+        r += lo - cs;
+    }
+    sorted[s + r] = i; sPred[s + r] = v; sLabel[s + r] = labels[i];
+}
+
+// MAP prefix sums along the ranked order, one thread per group.
+kernel void rank_map_prefix(
+    device const float *sLabel [[buffer(0)]],
+    device const uint  *gptr   [[buffer(1)]],
+    device float       *nRel   [[buffer(2)]],
+    device float       *acc    [[buffer(3)]],
+    constant RankParams &p     [[buffer(4)]],
+    uint g [[thread_position_in_grid]])
+{
+    if (g >= p.numGroups) return;
+    float r = 0, a = 0;
+    for (uint t = gptr[g], k = 0; t < gptr[g + 1]; ++t, ++k) {
+        float l = sLabel[t];
+        r += l; a += l / float(k + 1);
+        nRel[t] = r; acc[t] = a;
+    }
+}
+
+inline float rank_gain(float y, bool expGain) { return expGain ? float((1u << uint(y)) - 1u) : y; }
+inline float rank_discount(uint i) { return 1.0f / log2(float(i) + 2.0f); }
+
+struct RankPairCtx { uint kind; bool expGain; bool snorm; float idcg; float total; uint s; };
+
+// Pair of ranked positions i < j, labels differing: (lambda of the higher
+// document, hessian), XGBoost's formulas.
+inline float2 rank_pair(RankPairCtx c, uint i, uint j, float yi, float yj, float si, float sj,
+                        device const float *nRel, device const float *acc)
+{
+    bool iHigh = yi > yj;
+    float yh = iHigh ? yi : yj, yl = iHigh ? yj : yi;
+    float delta;
+    if (c.kind == 0) {
+        delta = 1.0f;
+    } else if (c.kind == 1) {
+        float gH = rank_gain(yh, c.expGain), gL = rank_gain(yl, c.expGain);
+        float dH = rank_discount(iHigh ? i : j), dL = rank_discount(iHigh ? j : i);
+        delta = fabs(((gH * dH + gL * dL) - (gL * dH + gH * dL)) * c.idcg);
+    } else {
+        float rh = float(i + 1), rl = float(j + 1);
+        float m = nRel[c.s + j], nn = nRel[c.s + i];
+        float accB = acc[c.s + j - 1] - acc[c.s + i];
+        delta = fabs(yi < yj ? ((m / rl - (nn + 1.0f) / rh) - accB) / c.total
+                             : ((nn / rh - m / rl) + accB) / c.total);
+    }
+    // sigmoid(x) and 1 - sigmoid(x) from one exp(-|x|) <= 1: no overflow and
+    // no cancellation when sigmoid ~ 1 (the CPU reference works in double).
+    float x = iHigh ? si - sj : sj - si;
+    float ex = precise::exp(-fabs(x)), inv = 1.0f / (1.0f + ex);
+    float sig = x >= 0 ? inv : ex * inv, q = x >= 0 ? ex * inv : inv;
+    if (c.snorm) delta /= fabs(x) + 0.01f;
+    return float2(-q * delta, max(sig * q, 1e-16f) * delta * 2.0f);
+}
+
+// One thread per ranked position t: the sum of its pairs' lambdas in the
+// CPU loop order (as the lower position of earlier pairs, then as the upper).
+kernel void rank_lambdas(
+    device const float *sPred   [[buffer(0)]],
+    device const float *sLabel  [[buffer(1)]],
+    device const uint  *groupOf [[buffer(2)]],
+    device const uint  *gptr    [[buffer(3)]],
+    device const uint  *sorted  [[buffer(4)]],
+    device const float *invIDCG [[buffer(5)]],
+    device const float *nRel    [[buffer(6)]],
+    device const float *acc     [[buffer(7)]],
+    device float2      *gh      [[buffer(8)]],
+    device float       *absOut  [[buffer(9)]],
+    constant RankParams &p      [[buffer(10)]],
+    uint t [[thread_position_in_grid]])
+{
+    if (t >= p.numSamples) return;
+    uint g = groupOf[t], s = gptr[g], n = gptr[g + 1] - s, r = t - s;
+    float ym = sLabel[t], sm = sPred[t];
+    uint kk = min(n, p.topK);
+    RankPairCtx c;
+    c.kind = p.kind; c.expGain = p.expGain != 0; c.s = s;
+    c.snorm = p.scoreNorm != 0 && sPred[s] != sPred[s + n - 1];
+    c.idcg = p.kind == 1 ? invIDCG[g] : 0.0f;
+    c.total = p.kind == 2 ? nRel[s + n - 1] : 0.0f;
+    float gs = 0, hs = 0, ab = 0;
+    for (uint a = 0; a < min(r, kk); ++a) {       // r is the lower position
+        float yo = sLabel[s + a];
+        if (yo == ym) continue;
+        float2 l = rank_pair(c, a, r, yo, ym, sPred[s + a], sm, nRel, acc);
+        gs += ym > yo ? l.x : -l.x; hs += l.y; ab -= l.x;
+    }
+    if (r < kk) {
+        for (uint b = r + 1; b < n; ++b) {        // r is the upper position
+            float yo = sLabel[s + b];
+            if (yo == ym) continue;
+            float2 l = rank_pair(c, r, b, ym, yo, sm, sPred[s + b], nRel, acc);
+            gs += ym > yo ? l.x : -l.x; hs += l.y; ab -= l.x;
+        }
+    }
+    gh[sorted[t]] = float2(gs, hs);
+    absOut[t] = ab;
+}
+
+// Per group: normalization log2(1 + S) / S (S = sum of -2 lambda) times the
+// group weight scale.
+kernel void rank_group_factor(
+    device const float *absOut [[buffer(0)]],
+    device const uint  *gptr   [[buffer(1)]],
+    device const float *scale  [[buffer(2)]],
+    device float       *factor [[buffer(3)]],
+    constant RankParams &p     [[buffer(4)]],
+    uint g [[thread_position_in_grid]])
+{
+    if (g >= p.numGroups) return;
+    float sum = 0;
+    for (uint t = gptr[g]; t < gptr[g + 1]; ++t) sum += absOut[t];
+    float norm = p.normalization != 0 && sum > 0 ? log2(1.0f + sum) / sum : 1.0f;
+    factor[g] = norm * scale[g];
+}
+
+kernel void rank_apply(
+    device float2      *gh      [[buffer(0)]],
+    device const uint  *groupOf [[buffer(1)]],
+    device const float *factor  [[buffer(2)]],
+    device atomic_uint *maxGH   [[buffer(3)]],
+    constant RankParams &p      [[buffer(4)]],
+    uint i [[thread_position_in_grid]])
+{
+    float g = 0, h = 0;
+    if (i < p.numSamples) {
+        float f = factor[groupOf[i]];
+        float2 v = gh[i] * f;
+        gh[i] = v; g = v.x; h = v.y;
+    }
+    reduce_max_gh(g, h, maxGH);
+}
+
+struct QuantParams { uint numSamples; uint precise; };
+#define HQ_FAST 127.0f
+#define HQ_PRECISE 1048575.0f
+// Precise variant (fork): grad is 18-bit (+sign) in its own word. Bounds:
+// threadgroup sum <= 4096 * (2^18 - 1) < 2^31; the accumulator hi word sums
+// <= rows * 2^18 / 2^16 < 2^30 for rows < 2^28 (host limit).
+#define GQ_PRECISE 262143.0f
 
 // Pack per-sample gradients: signed 16-bit grad in the high half, 7-bit
 // hess in the low half, both scaled against the GPU-reduced maxima.
@@ -183,12 +506,16 @@ kernel void quantize_gradients(
     if (i >= p.numSamples) return;
     float mg = as_type<float>(maxGH[0]);
     float mh = as_type<float>(maxGH[1]);
-    float gscale = mg > 0.0f ? 32767.0f / mg : 0.0f;
-    float hscale = mh > 0.0f ? 127.0f / mh : 0.0f;
+    float gscale = mg > 0.0f ? (p.precise ? GQ_PRECISE : 32767.0f) / mg : 0.0f;
+    float hscale = mh > 0.0f ? (p.precise ? HQ_PRECISE : HQ_FAST) / mh : 0.0f;
     float2 v = gh[i];
     int  qg = int(rint(v.x * gscale));
     uint qh = uint(rint(v.y * hscale));
-    ghq[i] = (uint(qg & 0xFFFF) << 16) | (qh & 0x7Fu);
+    if (p.precise) {
+        ((device uint2 *)ghq)[i] = uint2(uint(qg), min(qh, 1048575u));
+    } else {
+        ghq[i] = (uint(qg & 0xFFFF) << 16) | (qh & 0x7Fu);
+    }
 }
 
 // One-time identity permutation: level 0's "order" is all samples.
@@ -209,30 +536,39 @@ struct HistParams {
 // sample's order index, packed gradient and 4-feature bin word ONCE, then
 // accumulates 4 feature histograms in threadgroup memory with native
 // integer atomics. Flush dequantises into the float device histograms.
-kernel void build_histograms(
-    device const uchar  *binsRaw   [[buffer(0)]],
-    device const uint   *ghq       [[buffer(1)]],
-    device const uint   *order     [[buffer(2)]],
-    device const uint   *nodeStart [[buffer(3)]],
-    device const uint   *nodeCount [[buffer(4)]],
-    device atomic_float *hist      [[buffer(5)]],
-    device const uint   *maxGH     [[buffer(6)]],
-    device const uint   *nodeSlot  [[buffer(7)]],   // node -> hist slice index
-    constant HistParams &p         [[buffer(8)]],
-    uint3 tg  [[threadgroup_position_in_grid]],
-    uint  tid [[thread_index_in_threadgroup]])
+// BIN4 (fork): every bin index fits in 4 bits (numBins <= 16), and the
+// histogram reads a packed copy, 16 features per 8-byte row word, tile
+// entries `tile | laneMask << 16`. The threadgroup table shrinks from
+// 8 x 256 to 16 x 16 entries.
+template <bool PRECISE, bool BIN4>
+inline void build_hist_impl(
+    device const uchar  *binsRaw, device const uint *ghq, device const uint *order,
+    device const uint   *nodeStart, device const uint *nodeCount, device float *hist,
+    device const uint   *maxGH, device const uint *nodeSlot, device atomic_uint *acc,
+    device const uint   *tileList, device const uint *featMap, constant HistParams &p,
+    uint3 tg, uint tid,
+    threadgroup atomic_int *lg, threadgroup atomic_uint *lhc, threadgroup atomic_uint *lc)
 {
-    uint node = tg.z, tile = tg.y;
+    // Column sampling: the grid covers only tiles holding a feature this tree
+    // builds, and lanes (features) outside laneMask are skipped entirely.
+    uint node = tg.z;
+    uint tileEntry = tileList[tg.y];
+    constexpr uint LANES = BIN4 ? 16u : TILE_F;
+    constexpr uint LBITS = BIN4 ? 4u : 8u;            // bins per lane = 1 << LBITS
+    constexpr uint TABLE = LANES << LBITS;
+    uint tile = BIN4 ? (tileEntry & 0xFFFFu) : (tileEntry & 0xFFFFFFu);
+    uint laneMask = BIN4 ? (tileEntry >> 16) : (tileEntry >> 24);
     uint slot = nodeSlot[node];
     uint count = nodeCount[node];
     uint blockStart = tg.x * p.samplesPerGroup;
     if (blockStart >= count) return;   // uniform per threadgroup: safe early-out
 
-    threadgroup atomic_int  lg[TILE_F * 256];    // grad sums
-    threadgroup atomic_uint lhc[TILE_F * 256];   // (hess << 13) | count
-    for (uint b = tid; b < TILE_F * 256; b += TG_SIZE) {
+    // lg: grad sums. lhc: (hess << 13) | count, or (PRECISE) hess alone
+    // with counts in lc.
+    for (uint b = tid; b < TABLE; b += TG_SIZE) {
         atomic_store_explicit(&lg[b], 0, memory_order_relaxed);
         atomic_store_explicit(&lhc[b], 0u, memory_order_relaxed);
+        if (PRECISE) atomic_store_explicit(&lc[b], 0u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -241,70 +577,210 @@ kernel void build_histograms(
     device const uint *ord = order + nodeStart[node];
     for (uint s = blockStart + tid; s < blockEnd; s += TG_SIZE) {
         uint i = ord[s];
-        uint q = ghq[i];
-        int  qg = int(short(ushort(q >> 16)));
-        uint hc = ((q & 0x7Fu) << 13) | 1u;
+        int  qg;
+        uint hc;
+        if (PRECISE) {
+            uint2 q = ((device const uint2 *)ghq)[i];
+            qg = int(q.x);
+            hc = q.y;
+        } else {
+            uint q = ghq[i];
+            qg = int(short(ushort(q >> 16)));
+            hc = ((q & 0x7Fu) << 13) | 1u;
+        }
         uint2 bins8 = tiles[i];
-        for (uint lane = 0; lane < TILE_F; ++lane) {
-            uint word = lane < 4 ? bins8.x : bins8.y;
-            uint b = (word >> (8u * (lane & 3u))) & 0xFFu;
-            atomic_fetch_add_explicit(&lg[lane * 256 + b], qg, memory_order_relaxed);
-            atomic_fetch_add_explicit(&lhc[lane * 256 + b], hc, memory_order_relaxed);
+        for (uint lane = 0; lane < LANES; ++lane) {
+            if (!((laneMask >> lane) & 1u)) continue;   // uniform per threadgroup
+            uint b;
+            if (BIN4) {
+                uint word = lane < 8 ? bins8.x : bins8.y;
+                b = (word >> (4u * (lane & 7u))) & 0xFu;
+            } else {
+                uint word = lane < 4 ? bins8.x : bins8.y;
+                b = (word >> (8u * (lane & 3u))) & 0xFFu;
+            }
+            uint e = (lane << LBITS) + b;
+            atomic_fetch_add_explicit(&lg[e], qg, memory_order_relaxed);
+            atomic_fetch_add_explicit(&lhc[e], hc, memory_order_relaxed);
+            if (PRECISE) atomic_fetch_add_explicit(&lc[e], 1u, memory_order_relaxed);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float gInvScale = as_type<float>(maxGH[0]) / 32767.0f;
-    float hInvScale = as_type<float>(maxGH[1]) / 127.0f;
+    float gInvScale = as_type<float>(maxGH[0]) / (PRECISE ? GQ_PRECISE : 32767.0f);
+    float hInvScale = as_type<float>(maxGH[1]) / (PRECISE ? HQ_PRECISE : HQ_FAST);
     // Occupancy-proportional path: when ONE threadgroup owns the node
     // (count <= samplesPerGroup — every node once rows-per-node is small),
-    // write the slice densely instead of accumulating, so it needs no
-    // zeroing pass at all. 0 + x == x in fp, so values are bit-identical
-    // to the zero+add path. Multi-group nodes keep atomic accumulation
-    // into a slice that zero_built pre-zeroed.
+    // write the slice densely. Multi-group nodes add EXACT integers into
+    // `acc` ([node][feature][bin] x 5 words: grad lo/hi, hess lo/hi, count)
+    // and finalize_histograms converts them once all groups are done.
+    // Integer addition is associative, so the result no longer depends on
+    // the order threadgroups finish in (float atomics did: fork fix for
+    // run-to-run nondeterminism). Metal has no 64-bit atomic add, so the
+    // 64-bit sums are two 32-bit atomics with carry propagation.
     bool single = count <= p.samplesPerGroup;
-    for (uint idx = tid; idx < TILE_F * 256; idx += TG_SIZE) {
-        uint lane = idx >> 8, b = idx & 0xFFu;
-        uint f = tile * TILE_F + lane;
-        if (f >= p.numFeatures || b >= p.numBins) continue;
+    for (uint idx = tid; idx < TABLE; idx += TG_SIZE) {
+        uint lane = idx >> LBITS, b = idx & ((1u << LBITS) - 1u);
+        if (b >= p.numBins || !((laneMask >> lane) & 1u)) continue;
+        uint f = featMap[tile * LANES + lane];
+        if (f >= p.numFeatures) continue;
         int  gsum = atomic_load_explicit(&lg[idx], memory_order_relaxed);
         uint hc   = atomic_load_explicit(&lhc[idx], memory_order_relaxed);
+        uint hs   = PRECISE ? hc : hc >> 13;
+        uint cnt  = PRECISE ? atomic_load_explicit(&lc[idx], memory_order_relaxed)
+                            : hc & 0x1FFFu;
         ulong off = (((ulong)slot * p.numFeatures + f) * p.numBins + b) * HIST_CH;
         if (single) {
-            device float *hw = (device float *)hist + off;
+            device float *hw = hist + off;
             hw[0] = float(gsum) * gInvScale;
-            hw[1] = float(hc >> 13) * hInvScale;
-            hw[2] = float(hc & 0x1FFFu);
+            hw[1] = float(hs) * hInvScale;
+            hw[2] = float(cnt);
         } else {
-            if (gsum == 0 && hc == 0u) continue;
-            device atomic_float *h = hist + off;
-            atomic_fetch_add_explicit(&h[0], float(gsum) * gInvScale, memory_order_relaxed);
-            atomic_fetch_add_explicit(&h[1], float(hc >> 13) * hInvScale, memory_order_relaxed);
-            atomic_fetch_add_explicit(&h[2], float(hc & 0x1FFFu), memory_order_relaxed);
+            if (gsum == 0 && cnt == 0u) continue;
+            device atomic_uint *a = acc + (((ulong)node * p.numFeatures + f) * p.numBins + b) * ACC_WORDS;
+            acc_add(a + 0, uint(gsum) & 0xFFFFu);
+            acc_add(a + 1, uint(gsum >> 16));
+            acc_add(a + 2, hs & 0xFFFFu);
+            acc_add(a + 3, hs >> 16);
+            acc_add(a + 4, cnt);
         }
     }
 }
 
-struct ZeroBuiltParams { uint sliceLen; uint numNodes; uint samplesPerGroup; };
+#define BUILD_HIST_ARGS \
+    device const uchar  *binsRaw   [[buffer(0)]], \
+    device const uint   *ghq       [[buffer(1)]], \
+    device const uint   *order     [[buffer(2)]], \
+    device const uint   *nodeStart [[buffer(3)]], \
+    device const uint   *nodeCount [[buffer(4)]], \
+    device float        *hist      [[buffer(5)]], \
+    device const uint   *maxGH     [[buffer(6)]], \
+    device const uint   *nodeSlot  [[buffer(7)]], \
+    device atomic_uint  *acc       [[buffer(8)]], \
+    device const uint   *tileList  [[buffer(9)]], \
+    device const uint   *featMap   [[buffer(10)]], \
+    constant HistParams &p         [[buffer(11)]], \
+    uint3 tg  [[threadgroup_position_in_grid]], \
+    uint  tid [[thread_index_in_threadgroup]]
 
-// Zero only the histogram slices that will be accumulated into by more
-// than one threadgroup. Single-group builds dense-write their slice,
-// derived siblings are dense-written by subtraction, and dead nodes are
-// never read (find_splits' liveness guard) — none of them need zeroing.
-kernel void zero_built(
-    device const uint     *nodeCount [[buffer(0)]],
-    device float          *hist      [[buffer(1)]],
-    constant ZeroBuiltParams &p      [[buffer(2)]],
-    uint2 gid [[thread_position_in_grid]])
+kernel void build_histograms(BUILD_HIST_ARGS)
 {
-    uint j = gid.x, node = gid.y;
-    if (j >= p.sliceLen || node >= p.numNodes) return;
-    uint c = nodeCount[node];
-    if (c == 0 || c <= p.samplesPerGroup) return;
-    hist[(ulong)node * p.sliceLen + j] = 0.0f;
+    threadgroup atomic_int  lg[TILE_F * 256];
+    threadgroup atomic_uint lhc[TILE_F * 256];
+    build_hist_impl<false, false>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH, nodeSlot,
+                           acc, tileList, featMap, p, tg, tid, lg, lhc, lhc);
 }
 
-struct SubParams { uint sliceLen; };   // sliceLen = F * bins * 3
+kernel void build_histograms_precise(BUILD_HIST_ARGS)
+{
+    threadgroup atomic_int  lg[TILE_F * 256];
+    threadgroup atomic_uint lh[TILE_F * 256];
+    threadgroup atomic_uint lc[TILE_F * 256];
+    build_hist_impl<true, false>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH, nodeSlot,
+                          acc, tileList, featMap, p, tg, tid, lg, lh, lc);
+}
+
+kernel void build_histograms4(BUILD_HIST_ARGS)
+{
+    threadgroup atomic_int  lg[256];
+    threadgroup atomic_uint lhc[256];
+    build_hist_impl<false, true>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH, nodeSlot,
+                                 acc, tileList, featMap, p, tg, tid, lg, lhc, lhc);
+}
+
+kernel void build_histograms4_precise(BUILD_HIST_ARGS)
+{
+    threadgroup atomic_int  lg[256];
+    threadgroup atomic_uint lh[256];
+    threadgroup atomic_uint lc[256];
+    build_hist_impl<true, true>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH, nodeSlot,
+                                acc, tileList, featMap, p, tg, tid, lg, lh, lc);
+}
+
+struct CompactParams { uint numSamples; uint numFeatures; };
+
+// Column sampling: copy this tree's selected features into a dense tiled
+// matrix (same layout as the binned input), so build_histograms reads
+// ceil(selected / 8) tiles per row instead of every tile holding a selected
+// feature. Rows in a node are scattered, so each tile read is a cache-line
+// fetch: fewer tiles = proportionally fewer fetches. featMap maps compact
+// slot -> source feature (>= numFeatures = padding, written as bin 0).
+kernel void compact_bins(
+    device const uchar *src     [[buffer(0)]],
+    device uint2       *dst     [[buffer(1)]],
+    device const uint  *featMap [[buffer(2)]],
+    constant CompactParams &p   [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint i = gid.x, ct = gid.y;
+    if (i >= p.numSamples) return;
+    uint w[2] = {0u, 0u};
+    for (uint lane = 0; lane < TILE_F; ++lane) {
+        uint f = featMap[ct * TILE_F + lane];
+        uint b = f < p.numFeatures ? uint(src[bin_index(f, i, p.numSamples)]) : 0u;
+        w[lane >> 2] |= b << (8u * (lane & 3u));
+    }
+    dst[(ulong)ct * p.numSamples + i] = uint2(w[0], w[1]);
+}
+
+// BIN4 packing (fork): 16 features per 8-byte row word, 4 bits each, from
+// the 8-bit tiled matrix. With an identity featMap it packs the whole
+// matrix (once per fit); with a per-tree map it is the compact copy.
+kernel void compact_bins4(
+    device const uchar *src     [[buffer(0)]],
+    device uint2       *dst     [[buffer(1)]],
+    device const uint  *featMap [[buffer(2)]],
+    constant CompactParams &p   [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint i = gid.x, ct = gid.y;
+    if (i >= p.numSamples) return;
+    uint w[2] = {0u, 0u};
+    for (uint lane = 0; lane < 16u; ++lane) {
+        uint f = featMap[ct * 16u + lane];
+        uint b = f < p.numFeatures ? uint(src[bin_index(f, i, p.numSamples)]) : 0u;
+        w[lane >> 3] |= (b & 0xFu) << (4u * (lane & 7u));
+    }
+    dst[(ulong)ct * p.numSamples + i] = uint2(w[0], w[1]);
+}
+
+struct FinParams { uint numFeatures; uint numBins; uint numNodes; uint samplesPerGroup;
+                   uint precise; };
+
+// Convert multi-group nodes' exact integer sums to the float histograms
+// (same dequantisation as the single-group path) and reset the
+// accumulators to zero for the next build. Writes every (feature, bin) of
+// those slices, so they need no pre-zeroing.
+kernel void finalize_histograms(
+    device const uint   *nodeCount [[buffer(0)]],
+    device const uint   *nodeSlot  [[buffer(1)]],
+    device uint         *acc       [[buffer(2)]],
+    device float        *hist      [[buffer(3)]],
+    device const uint   *maxGH     [[buffer(4)]],
+    device const uchar  *buildMask [[buffer(5)]],   // per feature: built this tree
+    constant FinParams  &p         [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint j = gid.x, node = gid.y;              // j = feature * numBins + bin
+    if (j >= p.numFeatures * p.numBins || node >= p.numNodes) return;
+    if (buildMask[j / p.numBins] == 0) return;
+    if (nodeCount[node] <= p.samplesPerGroup) return;   // single-group or dead node
+    device uint *a = acc + ((ulong)node * p.numFeatures * p.numBins + j) * ACC_WORDS;
+    uint w0 = a[0], w1 = a[1], w2 = a[2], w3 = a[3], cnt = a[4];
+    if ((w0 | w1 | w2 | w3 | cnt) != 0u) {   // untouched bins: no write-back
+        a[0] = 0u; a[1] = 0u; a[2] = 0u; a[3] = 0u; a[4] = 0u;
+    }
+    long  g = long(int(w1)) * 65536l + long(w0);
+    ulong h = ulong(w3) * 65536ul + ulong(w2);
+    float gInvScale = as_type<float>(maxGH[0]) / (p.precise ? GQ_PRECISE : 32767.0f);
+    float hInvScale = as_type<float>(maxGH[1]) / (p.precise ? HQ_PRECISE : HQ_FAST);
+    device float *hw = hist + ((ulong)nodeSlot[node] * p.numFeatures * p.numBins + j) * HIST_CH;
+    hw[0] = float(g) * gInvScale;
+    hw[1] = float(h) * hInvScale;
+    hw[2] = float(cnt);
+}
+
+struct SubParams { uint sliceLen; uint featStride; };   // sliceLen = F * bins * 3, featStride = bins * 3
 
 // LightGBM's histogram-subtraction trick: the larger child's histogram is
 // parent - smallerChild, computed bin-wise. `map` holds (derive, parent,
@@ -315,24 +791,123 @@ kernel void subtract_histograms(
     device float       *cur       [[buffer(1)]],
     device const uint  *map       [[buffer(2)]],
     device const uint  *numDerive [[buffer(3)]],
-    constant SubParams &p         [[buffer(4)]],
+    device const uchar *buildMask [[buffer(4)]],   // features not built this tree are skipped
+    constant SubParams &p         [[buffer(5)]],
     uint2 gid [[thread_position_in_grid]])
 {
     uint j = gid.x;
     if (j >= p.sliceLen || gid.y >= numDerive[0]) return;
+    if (buildMask[j / p.featStride] == 0) return;
     uint d = map[gid.y * 3], par = map[gid.y * 3 + 1], sib = map[gid.y * 3 + 2];
     cur[(ulong)d * p.sliceLen + j] =
         prev[(ulong)par * p.sliceLen + j] - cur[(ulong)sib * p.sliceLen + j];
 }
 
+struct NodeSplit { int feature; uint bin; uint flags; };  // feature < 0 => leaf
+
 struct SplitParams {
     uint numFeatures; uint numBins; uint numNodes;
     float lambda; float minChildHess; float minSplitGain; float catSmooth;
     uint levelStart;
-    float catL2; float minDataPerGroup; uint maxCatThreshold; uint pad0;
+    float catL2; float minDataPerGroup; uint maxCatThreshold;
+    float alpha; float maxDelta;   // reg_alpha (L1), max_delta_step (0 = off)
+    // colsample_bylevel/bynode. colLevels = 0: per-tree featMask only.
+    // nodeFromSpec: leaf-wise pair search, heap ids from the spec word.
+    uint colLevels; uint treeSeed; float byNode; uint nodeFromSpec;
+    uint icActive;                 // interaction constraints on
 };
 
+// LWSpec word holding the heap id of the child evaluated in row 0 (the
+// smaller child); row 1 is its sibling. (LWSpec is declared further down.)
+#define LWSPEC_FIND_NODE 11
+
+inline uint col_hash(uint seed, uint node, uint f) {
+    uint x = seed ^ (node * 0x9E3779B1u) ^ (f * 0x85EBCA77u);
+    x ^= x >> 16; x *= 0x7FEB352Du; x ^= x >> 15; x *= 0x846CA68Bu; x ^= x >> 16;
+    return x;
+}
+
+// Column sampling for one (node, feature). colsample_bytree is in featMask
+// (per tree). With bylevel/bynode, levelMask[d] is the tree's features
+// sampled for depth d (host, exact count) and levelList[d] = {n, ids...};
+// bynode keeps the k = max(1, round(byNode * n)) features of the level
+// with the lowest hash(tree, node, f): an exact-size random subset, as in
+// XGBoost, without per-node memory.
+inline bool col_allowed(uint f, uint absNode, device const uchar *featMask,
+                        device const uchar *levelMask, device const uint *levelList,
+                        constant SplitParams &p)
+{
+    if (p.colLevels == 0) return featMask[f] != 0;
+    uint d = min(31u - clz(absNode + 1u), p.colLevels - 1u);
+    if (levelMask[d * p.numFeatures + f] == 0) return false;
+    if (p.byNode >= 1.0f) return true;
+    device const uint *list = levelList + d * (p.numFeatures + 1u);
+    uint n = list[0];
+    uint k = max(1u, uint(floor(p.byNode * float(n) + 0.5f)));
+    uint uf = col_hash(p.treeSeed, absNode, f);
+    uint rank = 0;
+    for (uint j = 0; j < n && rank < k; ++j) {
+        uint g = list[1u + j];
+        uint ug = col_hash(p.treeSeed, absNode, g);
+        rank += (ug < uf || (ug == uf && g < f)) ? 1u : 0u;
+    }
+    return rank < k;
+}
+
+// Interaction constraints (XGBoost semantics, fork). icSets[f] has bit j
+// set when feature f is in constraint set j (<= 64 sets). A node may split
+// on f when some set holding f also holds every feature used on its path;
+// a feature in no set acts as its own singleton set. The root may split on
+// anything. The path is read from the tree's own splits (heap ids), which
+// are written before any child is searched, so no per-node state.
+inline bool ic_allowed(uint f, uint absNode, device const NodeSplit *splits,
+                       device const uint2 *icSets, constant SplitParams &p)
+{
+    if (p.icActive == 0 || absNode == 0) return true;
+    uint2 mask = uint2(0xFFFFFFFFu);
+    int solo = -1;                              // path feature that is in no set
+    for (uint n = absNode; n > 0; ) {
+        n = (n - 1u) >> 1;
+        int pf = splits[n].feature;
+        uint2 s = icSets[pf];
+        if (s.x == 0u && s.y == 0u) solo = pf; else mask &= s;
+    }
+    uint2 fs = icSets[f];
+    if (fs.x == 0u && fs.y == 0u) return solo == int(f);
+    if (solo >= 0) return false;
+    return ((fs.x & mask.x) | (fs.y & mask.y)) != 0u;
+}
+
+inline uint split_abs_node(uint node, device const uint *spec, constant SplitParams &p) {
+    if (p.nodeFromSpec == 0) return p.levelStart + node;
+    uint s = spec[LWSPEC_FIND_NODE];
+    return node == 0 ? s : ((s & 1u) ? s + 1u : s - 1u);
+}
+
 struct SplitResult { float gain; uint bin; float gl; float hl; uint flags; };
+
+// XGBoost's leaf weight and split score (param.h CalcWeight / CalcGain).
+// With alpha = 0 and maxDelta = 0 they reduce to -G/(H+lambda) and
+// G^2/(H+lambda). (Under fast math the compiled rounding differs from the
+// pre-helper inline code, so near-tie splits can flip at the last ulp.)
+inline float thresh_l1(float g, float alpha) {
+    return g > alpha ? g - alpha : (g < -alpha ? g + alpha : 0.0f);
+}
+inline float calc_weight(float G, float H, float lambda, float alpha, float maxDelta) {
+    float w = -thresh_l1(G, alpha) / (H + lambda);
+    if (maxDelta > 0.0f) w = clamp(w, -maxDelta, maxDelta);
+    return w;
+}
+inline float calc_score(float G, float H, float lambda, float alpha, float maxDelta) {
+    if (maxDelta <= 0.0f) {
+        float t = thresh_l1(G, alpha);
+        return t * t / (H + lambda);
+    }
+    // Capped weight: score is -2 x the regularised objective at w, L1 term
+    // included (matches XGBoost 3.x; checked against its loss_chg).
+    float w = calc_weight(G, H, lambda, alpha, maxDelta);
+    return -(2.0f * (G * w + alpha * fabs(w)) + (H + lambda) * w * w);
+}
 
 inline SplitResult split_none() {
     SplitResult r;
@@ -344,12 +919,13 @@ inline SplitResult split_none() {
 // scan over data bins, trying the missing bin on each side. `cst` is the
 // monotone constraint (-1/0/+1). gl/hl are the ACTUAL left-child totals.
 inline SplitResult scan_numeric_split(device const float *h, uint numBins,
-                                      float lambda, float minChildHess, int cst)
+                                      float lambda, float minChildHess, int cst,
+                                      float alpha, float maxDelta)
 {
     uint dataBins = numBins - 1;
     float G = 0.0f, H = 0.0f;
     for (uint b = 0; b < numBins; ++b) { G += h[b*HIST_CH]; H += h[b*HIST_CH+1]; }
-    float parentScore = (G * G) / (H + lambda);
+    float parentScore = calc_score(G, H, lambda, alpha, maxDelta);
     SplitResult best = split_none();
     float Gm = h[dataBins*HIST_CH], Hm = h[dataBins*HIST_CH+1];
     float gl = 0.0f, hl = 0.0f;
@@ -360,10 +936,12 @@ inline SplitResult scan_numeric_split(device const float *h, uint numBins,
             if (hl >= minChildHess && rh >= minChildHess) {
                 bool ok = true;
                 if (cst != 0) {
-                    float vl = -gl / (hl + lambda), vr = -rg / (rh + lambda);
+                    float vl = calc_weight(gl, hl, lambda, alpha, maxDelta);
+                    float vr = calc_weight(rg, rh, lambda, alpha, maxDelta);
                     ok = cst > 0 ? vl <= vr : vl >= vr;
                 }
-                float gain = gl*gl/(hl+lambda) + rg*rg/(rh+lambda) - parentScore;
+                float gain = calc_score(gl, hl, lambda, alpha, maxDelta)
+                           + calc_score(rg, rh, lambda, alpha, maxDelta) - parentScore;
                 if (ok && gain > best.gain) {
                     best.gain = gain; best.bin = b; best.gl = gl; best.hl = hl; best.flags = 0;
                 }
@@ -375,10 +953,12 @@ inline SplitResult scan_numeric_split(device const float *h, uint numBins,
             if (lh >= minChildHess && rh >= minChildHess) {
                 bool ok = true;
                 if (cst != 0) {
-                    float vl = -lg / (lh + lambda), vr = -rg / (rh + lambda);
+                    float vl = calc_weight(lg, lh, lambda, alpha, maxDelta);
+                    float vr = calc_weight(rg, rh, lambda, alpha, maxDelta);
                     ok = cst > 0 ? vl <= vr : vl >= vr;
                 }
-                float gain = lg*lg/(lh+lambda) + rg*rg/(rh+lambda) - parentScore;
+                float gain = calc_score(lg, lh, lambda, alpha, maxDelta)
+                           + calc_score(rg, rh, lambda, alpha, maxDelta) - parentScore;
                 if (ok && gain > best.gain) {
                     best.gain = gain; best.bin = b; best.gl = lg; best.hl = lh;
                     best.flags = FLAG_DEFAULT_LEFT;
@@ -397,9 +977,9 @@ inline SplitResult scan_cat_prefixes(threadgroup const float *gArr,
                                      threadgroup const float *hArr,
                                      threadgroup const ushort *idx, int limit,
                                      float G, float H, float lambda, float catL2,
-                                     float minChildHess)
+                                     float minChildHess, float alpha, float maxDelta)
 {
-    float parentScore = (G * G) / (H + lambda);
+    float parentScore = calc_score(G, H, lambda, alpha, maxDelta);
     SplitResult best = split_none();
     float gl = 0.0f, hl = 0.0f;
     for (int i = 0; i < limit; ++i) {
@@ -408,7 +988,8 @@ inline SplitResult scan_cat_prefixes(threadgroup const float *gArr,
         float gr = G - gl, hr = H - hl;
         if (hl < minChildHess || hr < minChildHess) continue;
         float lam = lambda + catL2;
-        float gain = gl*gl/(hl+lam) + gr*gr/(hr+lam) - parentScore;
+        float gain = calc_score(gl, hl, lam, alpha, maxDelta)
+                   + calc_score(gr, hr, lam, alpha, maxDelta) - parentScore;
         if (gain > best.gain) {
             best.gain = gain; best.bin = uint(i + 1);
             best.gl = gl; best.hl = hl; best.flags = FLAG_CATEGORICAL;
@@ -427,7 +1008,12 @@ kernel void find_splits(
     device SplitResult  *results   [[buffer(4)]],
     device const float4 *stats     [[buffer(5)]],
     device const uint   *nodeSlot  [[buffer(6)]],
-    constant SplitParams &p        [[buffer(7)]],
+    device const uchar  *levelMask [[buffer(7)]],
+    device const uint   *levelList [[buffer(8)]],
+    device const uint   *lwSpec    [[buffer(9)]],
+    device const NodeSplit *splits [[buffer(10)]],  // this tree's splits (heap ids)
+    device const uint2  *icSets    [[buffer(11)]],
+    constant SplitParams &p        [[buffer(12)]],
     uint2 gid [[thread_position_in_grid]])
 {
     uint f = gid.x, node = gid.y;
@@ -437,14 +1023,109 @@ kernel void find_splits(
     // written, so never read them. stats.z (sample count) is written by
     // decide_splits for both children of every real split; the root is
     // always live.
-    if ((p.levelStart > 0 && stats[p.levelStart + node].z < 1.0f) || featMask[f] == 0) {
+    uint absNode = split_abs_node(node, lwSpec, p);
+    if ((p.levelStart > 0 && stats[p.levelStart + node].z < 1.0f)
+        || !col_allowed(f, absNode, featMask, levelMask, levelList, p)
+        || !ic_allowed(f, absNode, splits, icSets, p)) {
         results[node * p.numFeatures + f] = split_none();
         return;
     }
     device const float *h =
         hist + (((ulong)nodeSlot[node] * p.numFeatures + f) * p.numBins) * HIST_CH;
     results[node * p.numFeatures + f] =
-        scan_numeric_split(h, p.numBins, p.lambda, p.minChildHess, int(monotone[f]));
+        scan_numeric_split(h, p.numBins, p.lambda, p.minChildHess, int(monotone[f]),
+                           p.alpha, p.maxDelta);
+}
+
+// One candidate of the numeric scan, exactly as scan_numeric_split tests it.
+inline void numeric_candidate(thread SplitResult &best, float gl, float hl, float G, float H,
+                              float parentScore, uint b, uint flags, float lambda,
+                              float minChildHess, int cst, float alpha, float maxDelta)
+{
+    float rg = G - gl, rh = H - hl;
+    if (hl >= minChildHess && rh >= minChildHess) {
+        bool ok = true;
+        if (cst != 0) {
+            float vl = calc_weight(gl, hl, lambda, alpha, maxDelta);
+            float vr = calc_weight(rg, rh, lambda, alpha, maxDelta);
+            ok = cst > 0 ? vl <= vr : vl >= vr;
+        }
+        float gain = calc_score(gl, hl, lambda, alpha, maxDelta)
+                   + calc_score(rg, rh, lambda, alpha, maxDelta) - parentScore;
+        if (ok && gain > best.gain) {
+            best.gain = gain; best.bin = b; best.gl = gl; best.hl = hl; best.flags = flags;
+        }
+    }
+}
+
+// SIMD split search (fork, opt-in): one 32-lane simdgroup per (feature,
+// node), each lane owning ceil(numBins / 32) consecutive bins; lane sums
+// combine with a hardware prefix sum (float rounding differs from the serial
+// scan in the last digit). Ties resolve to the lowest (bin, missing-right
+// before missing-left), the candidate the serial scan's strict `>` keeps.
+kernel void find_splits_simd(
+    device const float  *hist      [[buffer(0)]],
+    device const uchar  *featFlags [[buffer(1)]],
+    device const uchar  *featMask  [[buffer(2)]],
+    device const char   *monotone  [[buffer(3)]],
+    device SplitResult  *results   [[buffer(4)]],
+    device const float4 *stats     [[buffer(5)]],
+    device const uint   *nodeSlot  [[buffer(6)]],
+    device const uchar  *levelMask [[buffer(7)]],
+    device const uint   *levelList [[buffer(8)]],
+    device const uint   *lwSpec    [[buffer(9)]],
+    device const NodeSplit *splits [[buffer(10)]],
+    device const uint2  *icSets    [[buffer(11)]],
+    constant SplitParams &p        [[buffer(12)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint f = gid.x >> 5, node = gid.y;               // uniform per simdgroup
+    if (f >= p.numFeatures || node >= p.numNodes) return;
+    if (featFlags[f] == 1) return;
+    uint absNode = split_abs_node(node, lwSpec, p);
+    if ((p.levelStart > 0 && stats[p.levelStart + node].z < 1.0f)
+        || !col_allowed(f, absNode, featMask, levelMask, levelList, p)
+        || !ic_allowed(f, absNode, splits, icSets, p)) {
+        if (lane == 0) results[node * p.numFeatures + f] = split_none();
+        return;
+    }
+    device const float *h =
+        hist + (((ulong)nodeSlot[node] * p.numFeatures + f) * p.numBins) * HIST_CH;
+    uint numBins = p.numBins, dataBins = numBins - 1;
+    uint per = (numBins + 31u) >> 5;                 // <= 8 (numBins <= 256)
+    uint b0 = lane * per;
+    float g[8], hh[8], pg[8], ph[8];
+    for (uint k = 0; k < 8; ++k) {
+        uint b = b0 + k;
+        bool in = k < per && b < numBins;
+        g[k] = in ? h[b * HIST_CH] : 0.0f;
+        hh[k] = in ? h[b * HIST_CH + 1] : 0.0f;
+    }
+    float sg = 0.0f, sh = 0.0f;
+    for (uint k = 0; k < per; ++k) { sg += g[k]; sh += hh[k]; }
+    float eg = simd_prefix_exclusive_sum(sg), eh = simd_prefix_exclusive_sum(sh);
+    for (uint k = 0; k < per; ++k) { eg += g[k]; eh += hh[k]; pg[k] = eg; ph[k] = eh; }
+    float G = simd_sum(sg), H = simd_sum(sh);
+    float parentScore = calc_score(G, H, p.lambda, p.alpha, p.maxDelta);
+    float Gm = h[dataBins * HIST_CH], Hm = h[dataBins * HIST_CH + 1];
+    int cst = int(monotone[f]);
+    SplitResult best = split_none();
+    for (uint k = 0; k < per; ++k) {
+        uint b = b0 + k;
+        if (b + 1 >= dataBins) break;
+        numeric_candidate(best, pg[k], ph[k], G, H, parentScore, b, 0u,
+                          p.lambda, p.minChildHess, cst, p.alpha, p.maxDelta);
+        if (Hm > 0.0f)
+            numeric_candidate(best, pg[k] + Gm, ph[k] + Hm, G, H, parentScore, b,
+                              FLAG_DEFAULT_LEFT, p.lambda, p.minChildHess, cst,
+                              p.alpha, p.maxDelta);
+    }
+    // Lane order is bin order: the max gain, lowest lane on ties.
+    float bestGain = simd_max(best.gain);
+    uint winner = simd_min(best.gain == bestGain ? lane : 32u);
+    if (lane == winner) results[node * p.numFeatures + f] = best;
+    else if (winner == 32u && lane == 0) results[node * p.numFeatures + f] = split_none();
 }
 
 // Categorical split search, one 256-thread threadgroup per (feature, node).
@@ -461,14 +1142,21 @@ kernel void find_splits_cat(
     device const float4 *stats     [[buffer(4)]],
     device const uint   *nodeSlot  [[buffer(5)]],
     device uint         *splitMask [[buffer(6)]],   // 8 words per (node, feature)
-    constant SplitParams &p        [[buffer(7)]],
+    device const uchar  *levelMask [[buffer(7)]],
+    device const uint   *levelList [[buffer(8)]],
+    device const uint   *lwSpec    [[buffer(9)]],
+    device const NodeSplit *splits [[buffer(10)]],
+    device const uint2  *icSets    [[buffer(11)]],
+    constant SplitParams &p        [[buffer(12)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
     uint f = catIndex[tg.x], node = tg.y;
     if (node >= p.numNodes) return;
+    uint absNode = split_abs_node(node, lwSpec, p);
     bool dead = (p.levelStart > 0 && stats[p.levelStart + node].z < 1.0f)
-        || featMask[f] == 0;
+        || !col_allowed(f, absNode, featMask, levelMask, levelList, p)
+        || !ic_allowed(f, absNode, splits, icSets, p);
     if (dead) {
         if (tid == 0) results[node * p.numFeatures + f] = split_none();
         return;
@@ -514,7 +1202,8 @@ kernel void find_splits_cat(
         // max_cat_threshold), curbing subset overfitting.
         int limit = min(m - 1, int(p.maxCatThreshold));
         SplitResult r = scan_cat_prefixes(gArr, hArr, idx, limit, G, H,
-                                          p.lambda, p.catL2, p.minChildHess);
+                                          p.lambda, p.catL2, p.minChildHess,
+                                          p.alpha, p.maxDelta);
         results[node * p.numFeatures + f] = r;
         bestK = r.bin;
     }
@@ -529,7 +1218,6 @@ kernel void find_splits_cat(
             atomic_load_explicit(&maskTG[tid], memory_order_relaxed);
 }
 
-struct NodeSplit { int feature; uint bin; uint flags; };  // feature < 0 => leaf
 
 inline float mask_count(device const float *h, device const uint *m, uint numBins) {
     float c = 0.0f;
@@ -570,19 +1258,21 @@ inline float left_count(device const float *h, SplitResult s, device const uint 
 // drift it past an inherited bound, crossing the child interval (lo > hi)
 // and silently discarding the ancestor's constraint.
 inline void child_bounds(float2 pb, int cst, float lG, float lH, float rG, float rH,
-                         float lambda, thread float2 &lb, thread float2 &rb)
+                         float lambda, float alpha, float maxDelta,
+                         thread float2 &lb, thread float2 &rb)
 {
     lb = pb; rb = pb;
     if (cst == 0) return;
-    float vl = -lG / (lH + lambda);
-    float vr = -rG / (rH + lambda);
+    float vl = calc_weight(lG, lH, lambda, alpha, maxDelta);
+    float vr = calc_weight(rG, rH, lambda, alpha, maxDelta);
     float mid = clamp(0.5f * (vl + vr), pb.x, pb.y);
     if (cst > 0) { lb.y = min(lb.y, mid); rb.x = max(rb.x, mid); }
     else         { lb.x = max(lb.x, mid); rb.y = min(rb.y, mid); }
 }
 
-inline float leaf_value(float G, float H, float lambda, float learningRate, float2 bb) {
-    return learningRate * clamp(-G / (H + lambda), bb.x, bb.y);
+inline float leaf_value(float G, float H, float lambda, float alpha, float maxDelta,
+                        float learningRate, float2 bb) {
+    return learningRate * clamp(calc_weight(G, H, lambda, alpha, maxDelta), bb.x, bb.y);
 }
 
 inline bool goes_left(uchar b, NodeSplit s, uint numBins,
@@ -607,7 +1297,7 @@ struct LWParams {
     uint numLeaves; uint maxDepth; uint samplesPerGroup; uint sliceLen;
     uint numFeatures; uint numBins; uint numTiles; uint numSamples;
     float lambda; float learningRate; float minSplitGain; float catSmooth;
-    float minDataPerGroup; uint numCat; uint pad1; uint pad2;
+    float minDataPerGroup; uint numCat; float alpha; float maxDelta;
 };
 
 struct LWOpen {
@@ -627,7 +1317,8 @@ struct LWSpec {
     uint segStart; uint segCount; uint feature; uint bin; uint flags;
     uint active;                    // partition/build/find pipeline runs
     uint childSlot; uint parentSlot; uint needsZero;
-    uint smallStart; uint smallCount; uint pad;
+    uint smallStart; uint smallCount;
+    uint findNode;                  // heap id of the row-0 (smaller) child; LWSPEC_FIND_NODE
 };
 
 inline bool part_left(uchar b, device const uint *mask, device const LWSpec *s,
@@ -751,24 +1442,16 @@ kernel void copy_region(
     dst[spec->segStart + j] = src[spec->segStart + j];
 }
 
-kernel void zero_slot(
-    device float        *hist [[buffer(0)]],
-    device const LWSpec *spec [[buffer(1)]],
-    constant LWParams   &p    [[buffer(2)]],
-    uint j [[thread_position_in_grid]])
-{
-    if (!spec->active || !spec->needsZero || j >= p.sliceLen) return;
-    hist[(ulong)spec->childSlot * p.sliceLen + j] = 0.0f;
-}
-
 // sibling = parent - child, in place in the parent's histogram slot.
 kernel void subtract_slot(
     device float        *hist [[buffer(0)]],
     device const LWSpec *spec [[buffer(1)]],
-    constant LWParams   &p    [[buffer(2)]],
+    device const uchar  *buildMask [[buffer(2)]],
+    constant LWParams   &p    [[buffer(3)]],
     uint j [[thread_position_in_grid]])
 {
     if (!spec->active || j >= p.sliceLen) return;
+    if (buildMask[j / (p.numBins * HIST_CH)] == 0) return;
     hist[(ulong)spec->parentSlot * p.sliceLen + j] -=
         hist[(ulong)spec->childSlot * p.sliceLen + j];
 }
@@ -851,7 +1534,7 @@ kernel void leaf_init(
     int bestF;
     SplitResult best = best_feature(results, p.numFeatures, bestF);
     bounds[0] = float2(-FLT_MAX, FLT_MAX);
-    leafValues[0] = leaf_value(G, H, p.lambda, p.learningRate, bounds[0]);
+    leafValues[0] = leaf_value(G, H, p.lambda, p.alpha, p.maxDelta, p.learningRate, bounds[0]);
     cover[0] = C;
     LWOpen root;
     root.node = 0; root.slot = 0; root.segStart = 0; root.count = rootCount[0];
@@ -928,13 +1611,13 @@ kernel void leaf_pick_apply(
     uint rCount = L.count - lCount;
     int cst = (best.flags & FLAG_CATEGORICAL) ? 0 : int(monotone[bestF]);
     float2 lb, rb;
-    child_bounds(bounds[L.node], cst, lG, lH, rG, rH, p.lambda, lb, rb);
+    child_bounds(bounds[L.node], cst, lG, lH, rG, rH, p.lambda, p.alpha, p.maxDelta, lb, rb);
     bounds[lcNode] = lb;
     bounds[rcNode] = rb;
     cover[lcNode] = leftCount;
     cover[rcNode] = float(rCount);
-    leafValues[lcNode] = leaf_value(lG, lH, p.lambda, p.learningRate, lb);
-    leafValues[rcNode] = leaf_value(rG, rH, p.lambda, p.learningRate, rb);
+    leafValues[lcNode] = leaf_value(lG, lH, p.lambda, p.alpha, p.maxDelta, p.learningRate, lb);
+    leafValues[rcNode] = leaf_value(rG, rH, p.lambda, p.alpha, p.maxDelta, p.learningRate, rb);
 
     uint childDepth = L.depth + 1;
     bool canEval = childDepth < p.maxDepth && state->leaves + 1 < p.numLeaves
@@ -969,6 +1652,7 @@ kernel void leaf_pick_apply(
         spec->parentSlot = L.slot;
         spec->smallStart = leftBuilds ? cl.segStart : cr.segStart;
         spec->smallCount = leftBuilds ? cl.count : cr.count;
+        spec->findNode = leftBuilds ? lcNode : rcNode;
         spec->needsZero = spec->smallCount > p.samplesPerGroup ? 1u : 0u;
         spec->active = 1;
         slotMap[0] = newSlot;
@@ -1067,13 +1751,13 @@ kernel void leaf_step(
                 uint rCount = L.count - lCount;
                 int cst = (best.flags & FLAG_CATEGORICAL) ? 0 : int(monotone[bestF]);
                 float2 lb, rb;
-                child_bounds(bounds[L.node], cst, lG, lH, rG, rH, p.lambda, lb, rb);
+                child_bounds(bounds[L.node], cst, lG, lH, rG, rH, p.lambda, p.alpha, p.maxDelta, lb, rb);
                 bounds[lcNode] = lb;
                 bounds[rcNode] = rb;
                 cover[lcNode] = leftCount;
                 cover[rcNode] = float(rCount);
-                leafValues[lcNode] = leaf_value(lG, lH, p.lambda, p.learningRate, lb);
-                leafValues[rcNode] = leaf_value(rG, rH, p.lambda, p.learningRate, rb);
+                leafValues[lcNode] = leaf_value(lG, lH, p.lambda, p.alpha, p.maxDelta, p.learningRate, lb);
+                leafValues[rcNode] = leaf_value(rG, rH, p.lambda, p.alpha, p.maxDelta, p.learningRate, rb);
                 uint childDepth = L.depth + 1;
                 bool canEval = childDepth < p.maxDepth
                     && state->leaves + 1 < p.numLeaves && lCount > 0 && rCount > 0;
@@ -1105,6 +1789,7 @@ kernel void leaf_step(
                     spec->parentSlot = L.slot;
                     spec->smallStart = leftBuilds ? cl.segStart : cr.segStart;
                     spec->smallCount = leftBuilds ? cl.count : cr.count;
+                    spec->findNode = leftBuilds ? lcNode : rcNode;
                     spec->needsZero = spec->smallCount > p.samplesPerGroup ? 1u : 0u;
                     spec->active = 1;
                     slotMap[0] = newSlot;
@@ -1132,14 +1817,8 @@ kernel void leaf_step(
     threadgroup_barrier(mem_flags::mem_device);
 
     if (!spec->active) return;
-    // The smaller child's slot is accumulated into by several build
-    // groups when it exceeds samplesPerGroup (build_histograms only
-    // writes densely for single-group nodes), so it must start zeroed.
-    // Slots are reused across trees; nothing else clears them.
-    if (spec->needsZero) {
-        device float *dst = hist + (ulong)spec->childSlot * p.sliceLen;
-        for (uint j = tid; j < p.sliceLen; j += TG_SIZE) dst[j] = 0.0f;
-    }
+    // No slot clearing: build_histograms writes single-group slots densely
+    // and finalize_histograms writes every bin of multi-group slots.
 
     // --- single-group stable partition of the split segment ---
     uint segStart = spec->segStart, n = spec->segCount;
@@ -1434,7 +2113,7 @@ struct DecideParams {
     uint levelStart; uint numLevel; uint numFeatures; uint numBins;
     uint numTiles; uint samplesPerGroup; uint isLastLevel;
     float lambda; float learningRate; float minSplitGain; float catSmooth;
-    float minDataPerGroup;
+    float minDataPerGroup; float alpha; float maxDelta;
 };
 
 // GPU-side split decisions: one threadgroup per level. Phase 1 (parallel
@@ -1467,6 +2146,7 @@ kernel void decide_splits(
     uint tid [[thread_position_in_threadgroup]])
 {
     // Root totals from feature 0's histogram (all bins, missing included).
+    // The host always builds feature 0, even when column sampling drops it.
     if (p.levelStart == 0 && tid == 0) {
         float G = 0.0f, H = 0.0f, C = 0.0f;
         for (uint b = 0; b < p.numBins; ++b) {
@@ -1500,13 +2180,13 @@ kernel void decide_splits(
             stats[2*a+2] = float4(rG, rH, st.z - leftCount, 0.0f);
             int cst = (best.flags & FLAG_CATEGORICAL) ? 0 : int(monotone[bestF]);
             float2 lb, rb;
-            child_bounds(bounds[a], cst, best.gl, best.hl, rG, rH, p.lambda, lb, rb);
+            child_bounds(bounds[a], cst, best.gl, best.hl, rG, rH, p.lambda, p.alpha, p.maxDelta, lb, rb);
             bounds[2*a+1] = lb;
             bounds[2*a+2] = rb;
         } else {
             splits[a] = leaf;
             nodeGains[a] = 0.0f;
-            leafValues[a] = leaf_value(st.x, st.y, p.lambda, p.learningRate, bounds[a]);
+            leafValues[a] = leaf_value(st.x, st.y, p.lambda, p.alpha, p.maxDelta, p.learningRate, bounds[a]);
         }
     }
     threadgroup_barrier(mem_flags::mem_device);
@@ -1548,7 +2228,8 @@ kernel void decide_splits(
     routeArgsNext[2] = 1;
 }
 
-struct FinalParams { uint lastStart; uint numLast; float lambda; float learningRate; };
+struct FinalParams { uint lastStart; uint numLast; float lambda; float learningRate;
+                     float alpha; float maxDelta; };
 
 // Nodes at the deepest level are always leaves; their stats were written by
 // the last decide_splits pass.
@@ -1566,7 +2247,7 @@ kernel void final_leaves(
     splits[a] = ns;
     float4 st = stats[a];
     leafValues[a] = st.z >= 1.0f
-        ? leaf_value(st.x, st.y, p.lambda, p.learningRate, bounds[a]) : 0.0f;
+        ? leaf_value(st.x, st.y, p.lambda, p.alpha, p.maxDelta, p.learningRate, bounds[a]) : 0.0f;
 }
 
 // Copy per-node sample counts out of the stats buffer so the host can
@@ -1640,6 +2321,15 @@ kernel void predict_forest(
         for (uint c = 0; c < p.numClasses; ++c)
             out[i * p.numClasses + c] = exp(out[i * p.numClasses + c]);
     }
+}
+
+kernel void copy_floats(
+    device const float *src [[buffer(0)]],
+    device float       *dst [[buffer(1)]],
+    constant uint      &n   [[buffer(2)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i < n) dst[i] = src[i];
 }
 
 kernel void zero_buffer(
