@@ -1,6 +1,7 @@
 # MacBoost (fork): faster, deterministic, closer to XGBoost
 
-A fork of [MacBoost](https://github.com/alex-rowley/macboost) 1.6.3, the
+A fork of [MacBoost](https://github.com/alex-rowley/macboost) 1.6.3 (based on upstream
+commit [`173cc80`](https://github.com/alex-rowley/macboost/commit/173cc80f66ae733e313055d17b6adcf2b9dcada9)), the
 gradient-boosting library that runs the XGBoost/LightGBM histogram algorithm as
 Metal compute kernels on the GPU of Apple-silicon Macs. It keeps upstream's API,
 model format and features, and adds:
