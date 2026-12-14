@@ -348,6 +348,53 @@ public func macboost_dataset_subset(
     }
 }
 
+/// Rows `rowIdx` and columns `colIdx` of a dataset (a null pointer: all of
+/// them), without re-binning.
+@_cdecl("macboost_dataset_take")
+public func macboost_dataset_take(
+    _ h: UnsafeMutableRawPointer?, _ rowIdx: UnsafePointer<Int64>?, _ nRows: Int64,
+    _ colIdx: UnsafePointer<Int64>?, _ nCols: Int64,
+    _ err: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> UnsafeMutableRawPointer? {
+    do {
+        guard let h else { throw MacBoostError.invalidInput("null dataset") }
+        let b = try MacBooster(params: BoosterParams())
+        let sub = try b.subset(binned(h),
+                               rows: rowIdx.map { p in (0..<Int(nRows)).map { Int(p[$0]) } },
+                               cols: colIdx.map { p in (0..<Int(nCols)).map { Int(p[$0]) } })
+        return Unmanaged.passRetained(sub).toOpaque()
+    } catch {
+        setError(err, "\(error)")
+        return nil
+    }
+}
+
+/// Every column of `a`, then every column of `b` (same rows), without
+/// re-binning; `a`'s memory is shared where its bin count is kept.
+@_cdecl("macboost_dataset_hstack")
+public func macboost_dataset_hstack(
+    _ a: UnsafeMutableRawPointer?, _ b: UnsafeMutableRawPointer?,
+    _ err: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> UnsafeMutableRawPointer? {
+    do {
+        guard let a, let b else { throw MacBoostError.invalidInput("null dataset") }
+        let m = try MacBooster(params: BoosterParams()).hstack(binned(a), binned(b))
+        return Unmanaged.passRetained(m).toOpaque()
+    } catch {
+        setError(err, "\(error)")
+        return nil
+    }
+}
+
+/// [bytes of the binned matrix, leading bytes shared with the dataset it was
+/// built from, the bin count asked for] of a dataset.
+@_cdecl("macboost_dataset_memory")
+public func macboost_dataset_memory(_ h: UnsafeMutableRawPointer?, _ out: UnsafeMutablePointer<Int64>?) {
+    guard let h, let out else { return }
+    let m = binned(h)
+    out[0] = Int64(m.byteCount); out[1] = Int64(m.sharedBytes); out[2] = Int64(m.requestedBins)
+}
+
 /// Train on a dataset. The validation set (optional) is either a dataset
 /// built with reference = the training one (validDs) or raw float32
 /// feature-major rows (xValid), with labels yValid.
@@ -380,9 +427,13 @@ public func macboost_train_binned(
             evalSet?.segments = cfg.valid_segments
         }
         let verbose = cfg.verbose ?? false
+        let initModel = try cfg.init_model.map {
+            try MacBooster.load(from: URL(fileURLWithPath: $0))
+        }
         try b.fit(binned: m, labels: Y, weights: weights, valid: evalSet, validBinned: vb,
                   earlyStoppingRounds: cfg.early_stopping_rounds ?? 0,
-                  evalEvery: cfg.eval_every ?? 0, progress: verbose ? { print($0) } : nil)
+                  evalEvery: cfg.eval_every ?? 0, initModel: initModel,
+                  progress: verbose ? { print($0) } : nil)
         return Unmanaged.passRetained(b).toOpaque()
     } catch {
         setError(err, "\(error)")

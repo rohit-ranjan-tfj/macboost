@@ -740,9 +740,9 @@ public final class MacBooster {
             }
         }
         if let im = initModel {
-            guard let xv = X, xv.isFeatureMajor else {
+            guard gpuBinned != nil || X?.isFeatureMajor == true else {
                 throw MacBoostError.invalidInput(
-                    "initModel requires raw features (not a prebinned dataset)")
+                    "initModel requires raw features or a binned matrix (not a .mbds dataset)")
             }
             guard im.numFeatures == cols else {
                 throw MacBoostError.invalidInput(
@@ -750,6 +750,11 @@ public final class MacBooster {
             }
             guard im.params.objective == params.objective else {
                 throw MacBoostError.invalidInput("initModel objective differs")
+            }
+            let outputs = params.objective == .multiclass ? params.numClasses : params.numTargets
+            guard im.baseScores.count == outputs else {
+                throw MacBoostError.invalidInput(
+                    "initModel has \(im.baseScores.count) outputs, this fit has \(outputs)")
             }
         }
         fitWarnings = []
@@ -1405,23 +1410,79 @@ public final class MacBooster {
             baseScore = try singleBase(labels)
             baseScores = [baseScore]
         }
-        if let im = initModel, let X {
+        if let im = initModel, X == nil {
+            // Warm start on binned rows: the same seed, from the bins. Every
+            // threshold of the init model must be one of this matrix's edges,
+            // which it is when the model was fitted on the same binning.
+            baseScore = im.baseScore
+            baseScores = im.baseScores
+            for k in 0..<K {
+                var base = im.baseScores[min(k, im.baseScores.count - 1)]
+                vDSP_vfill(&base, predsPtr + k * rows, 1, vDSP_Length(rows))
+                if let v = valid, let vp = validPredsBuf {
+                    vDSP_vfill(&base, vp.contents().bindMemory(
+                        to: Float.self, capacity: v.rows * K) + k * v.rows, 1, vDSP_Length(v.rows))
+                }
+            }
+            let numEdges = dataBins - 1
+            let cb = engine.queue.makeCommandBuffer()!
+            let e = engine.beginCompute(cb)
+            for (t, tr) in im.trees.enumerated() {
+                let nodes = tr.feature.count
+                var splits = [NodeSplit](repeating: NodeSplit(feature: -1, bin: 0, flags: 0), count: nodes)
+                for n in 0..<nodes where tr.feature[n] >= 0 {
+                    let f = Int(tr.feature[n])
+                    var bin = 0
+                    if UInt32(tr.flags[n]) & flagCategorical == 0 {
+                        guard let k = (0..<numEdges).first(where: {
+                            edges[f * numEdges + $0] == tr.threshold[n] }) else {
+                            throw MacBoostError.invalidInput(
+                                "initModel splits feature \(f) at \(tr.threshold[n]), which is not a bin "
+                                + "edge of this dataset: fit it on the same binning, or pass raw features")
+                        }
+                        bin = k
+                    }
+                    splits[n] = NodeSplit(feature: tr.feature[n], bin: UInt32(bin), flags: UInt32(tr.flags[n]))
+                }
+                var depth = 0
+                while (2 << (depth + 1)) - 1 <= nodes { depth += 1 }
+                let masks = engine.makeBuffer(tr.catMask.isEmpty ? [UInt32](repeating: 0, count: nodes * 8)
+                                                                  : tr.catMask)
+                let bufs = [engine.makeBuffer(splits), engine.makeBuffer(tr.leaf), masks]
+                e.dispatch("predict_tree_binned", buffers: [binsBuf, predsBuf] + bufs,
+                           params: PredictParams(numSamples: UInt32(rows), maxDepth: UInt32(depth),
+                                                 numBins: UInt32(nBins), predOffset: UInt32((t % K) * rows)),
+                           grid: MTLSize(width: rows, height: 1, depth: 1),
+                           threadgroup: MTLSize(width: tgSize, height: 1, depth: 1))
+                if let v = valid, let vb = validBinsBuf, let vp = validPredsBuf {
+                    e.dispatch("predict_tree_binned", buffers: [vb, vp] + bufs,
+                               params: PredictParams(numSamples: UInt32(v.rows), maxDepth: UInt32(depth),
+                                                     numBins: UInt32(nBins),
+                                                     predOffset: UInt32((t % K) * v.rows)),
+                               grid: MTLSize(width: v.rows, height: 1, depth: 1),
+                               threadgroup: MTLSize(width: tgSize, height: 1, depth: 1))
+                }
+            }
+            e.end()
+            cb.commit()
+            cb.waitUntilCompleted()
+        } else if let im = initModel, let X {
             // Warm start: running predictions begin at the init model's raw
             // scores; its trees become the ensemble prefix. (Feature-major
             // view enforced at validation.)
             baseScore = im.baseScore
+            baseScores = im.baseScores
             let seed = im.predictRawScores(
                 featureMajor: Array(UnsafeBufferPointer(start: X.base,
                                                         count: rows * cols)),
                 rows: rows, cols: cols)
-            seed.withUnsafeBufferPointer { predsPtr.update(from: $0.baseAddress!, count: rows) }
+            // Scores come back row by row (i * K + k); predictions are kept output by output.
+            for k in 0..<K { for i in 0..<rows { predsPtr[k * rows + i] = seed[i * K + k] } }
             if let v = valid, let vp = validPredsBuf {
                 let vseed = im.predictRawScores(featureMajor: v.featureMajor,
                                                 rows: v.rows, cols: cols)
-                vseed.withUnsafeBufferPointer {
-                    vp.contents().bindMemory(to: Float.self, capacity: v.rows)
-                        .update(from: $0.baseAddress!, count: v.rows)
-                }
+                let vPtr = vp.contents().bindMemory(to: Float.self, capacity: v.rows * K)
+                for k in 0..<K { for i in 0..<v.rows { vPtr[k * v.rows + i] = vseed[i * K + k] } }
             }
         } else {
             for k in 0..<K {

@@ -125,6 +125,37 @@ kernel void gather_rows(
     dst[(ulong)t * p.dstRows + j] = src[(ulong)t * p.srcRows + idx[j]];
 }
 
+// Columns (and optionally rows) of one or two tiled bin matrices, written as
+// tiles firstTile.. of a new one. colMap gives each destination feature its
+// source column (bit 31: from srcB); lut, when used, relabels its bins (a
+// change of bin count). Lanes past the last feature are zero.
+struct TakeParams { uint srcRows; uint dstRows; uint dstCols; uint firstTile; uint flags; };
+kernel void take_columns(
+    device const uchar *srcA   [[buffer(0)]],
+    device const uchar *srcB   [[buffer(1)]],
+    device uchar       *dst    [[buffer(2)]],
+    device const uint  *colMap [[buffer(3)]],
+    device const uint  *rowIdx [[buffer(4)]],   // flags bit 0: gather these rows
+    device const uchar *lut    [[buffer(5)]],   // flags bit 1: 256 entries per destination feature
+    constant TakeParams &p     [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint i = gid.x, t = p.firstTile + gid.y;
+    if (i >= p.dstRows || t * TILE_F >= p.dstCols) return;
+    uint r = (p.flags & 1u) ? rowIdx[i] : i;
+    device uchar *out = dst + (ulong)t * p.dstRows * TILE_F + (ulong)i * TILE_F;
+    for (uint lane = 0; lane < TILE_F; ++lane) {
+        uint f = t * TILE_F + lane;
+        uchar b = 0;
+        if (f < p.dstCols) {
+            uint m = colMap[f], c = m & 0x7FFFFFFFu;
+            b = (m >> 31) ? srcB[bin_index(c, r, p.srcRows)] : srcA[bin_index(c, r, p.srcRows)];
+            if (p.flags & 2u) b = lut[f * 256u + b];
+        }
+        out[lane] = b;
+    }
+}
+
 kernel void check_exact_bins(
     device const float *X         [[buffer(0)]],
     device const float *edges     [[buffer(1)]],

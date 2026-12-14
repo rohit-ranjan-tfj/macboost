@@ -32,7 +32,7 @@ final class MetalEngine {
     let profiler: KernelProfiler?
 
     static let kernelNames = [
-        "bin_data", "bin_codes", "gather_rows", "compute_gradients", "compute_gradients_multiclass", "rank_order", "rank_chunk_sort", "rank_from_chunks", "rank_map_prefix", "rank_lambdas", "rank_group_factor", "rank_apply", "quantize_gradients", "iota",
+        "bin_data", "bin_codes", "gather_rows", "take_columns", "compute_gradients", "compute_gradients_multiclass", "rank_order", "rank_chunk_sort", "rank_from_chunks", "rank_map_prefix", "rank_lambdas", "rank_group_factor", "rank_apply", "quantize_gradients", "iota",
         "check_exact_bins", "build_histograms", "build_histograms_precise", "build_histograms4",
         "build_histograms4_precise", "finalize_histograms", "compact_bins", "compact_bins4", "subtract_histograms", "find_splits", "find_splits_simd",
         "init_tree", "decide_splits", "final_leaves", "find_splits_cat",
@@ -75,6 +75,35 @@ final class MetalEngine {
 
     func makeBuffer(length: Int) -> MTLBuffer {
         device.makeBuffer(length: max(length, 16), options: .storageModeShared)!
+    }
+
+    /// A zero-filled buffer of `length` bytes whose first `sharedBytes` (whole
+    /// pages) are `source`'s own memory pages, mapped a second time: nothing
+    /// is copied, and the pages live as long as either buffer does. Returns
+    /// the bytes actually shared: 0 when the mapping could not be made (or
+    /// MACBOOST_SHARE_PAGES=0), and the caller copies instead.
+    func makeBuffer(sharing source: MTLBuffer, sharedBytes: Int, length: Int) -> (MTLBuffer, Int) {
+        let page = Int(getpagesize())
+        let total = (max(length, 16) + page - 1) / page * page
+        guard sharedBytes > 0, sharedBytes % page == 0, sharedBytes <= source.length,
+              ProcessInfo.processInfo.environment["MACBOOST_SHARE_PAGES"] != "0",
+              let p = mmap(nil, total, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0),
+              p != MAP_FAILED else {
+            return (makeBuffer(length: length), 0)
+        }
+        var target = mach_vm_address_t(UInt(bitPattern: p))
+        var cur = vm_prot_t(0), most = vm_prot_t(0)
+        let kr = mach_vm_remap(mach_task_self_, &target, mach_vm_size_t(sharedBytes), 0,
+                               VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self_,
+                               mach_vm_address_t(UInt(bitPattern: source.contents())), 0,
+                               &cur, &most, VM_INHERIT_NONE)
+        if kr == KERN_SUCCESS,
+           let b = device.makeBuffer(bytesNoCopy: p, length: total, options: .storageModeShared,
+                                     deallocator: { q, n in munmap(q, n) }) {
+            return (b, sharedBytes)
+        }
+        munmap(p, total)
+        return (makeBuffer(length: length), 0)
     }
 
     func makeBuffer(bytes: UnsafeRawPointer, length: Int) -> MTLBuffer {

@@ -7,24 +7,35 @@ import Metal
 ///
 /// Built from float input (quantile edges, or one bin per distinct value with
 /// `levels`), or from 8-bit integer codes without ever widening them to
-/// float (ordinal / pre-binned features). `subset(rows:)` gathers
-/// rows on the GPU (time or group folds without re-binning); a matrix built with
-/// `reference:` reuses another's edges, e.g. a validation set.
+/// float (ordinal / pre-binned features). `subset(rows:cols:)` gathers rows
+/// and columns on the GPU (folds, feature sets) and `hstack` puts matrices
+/// side by side, both without re-binning; a matrix built with `reference:`
+/// reuses another's edges, e.g. a validation set.
 public final class BinnedMatrix {
     public let rows: Int
     public let cols: Int
     public let numBins: Int
+    /// The bin count asked for when the features were binned (`numBins` is 16
+    /// when every feature fitted in 16).
+    public let requestedBins: Int
     public let categorical: Set<Int>
     public let edges: [Float]
     public var featureNames: [String]?
+    /// Leading bytes of `bins` that are another matrix's memory pages, mapped
+    /// again rather than copied (hstack, column views).
+    public let sharedBytes: Int
     let bins: MTLBuffer
 
-    init(rows: Int, cols: Int, numBins: Int, categorical: Set<Int>, edges: [Float],
-         bins: MTLBuffer, featureNames: [String]?) {
+    init(rows: Int, cols: Int, numBins: Int, requestedBins: Int, categorical: Set<Int>,
+         edges: [Float], bins: MTLBuffer, featureNames: [String]?, sharedBytes: Int = 0) {
         self.rows = rows; self.cols = cols; self.numBins = numBins
+        self.requestedBins = requestedBins
         self.categorical = categorical; self.edges = edges; self.bins = bins
-        self.featureNames = featureNames
+        self.featureNames = featureNames; self.sharedBytes = sharedBytes
     }
+
+    /// Size of the binned matrix in bytes (8 features per 8-byte word per row).
+    public var byteCount: Int { rows * ((cols + 7) / 8) * 8 }
 
     /// True when `other` maps raw values to bins exactly as this matrix does.
     public func sharesBinning(with other: BinnedMatrix) -> Bool {
@@ -152,8 +163,10 @@ extension MacBooster {
                         threadgroup: MTLSize(width: 256, height: 1, depth: 1))
         cb.commit()
         cb.waitUntilCompleted()
-        return BinnedMatrix(rows: rows, cols: cols, numBins: nBins, categorical: categorical,
-                            edges: edges, bins: bins, featureNames: reference?.featureNames)
+        return BinnedMatrix(rows: rows, cols: cols, numBins: nBins,
+                            requestedBins: reference?.requestedBins ?? params.numBins,
+                            categorical: categorical, edges: edges, bins: bins,
+                            featureNames: reference?.featureNames)
     }
 
     /// Bin 8-bit integer codes (uint8, or int8 when `signed`) without
@@ -274,8 +287,10 @@ extension MacBooster {
                         threadgroup: MTLSize(width: 256, height: 1, depth: 1))
         cb.commit()
         cb.waitUntilCompleted()
-        return BinnedMatrix(rows: rows, cols: cols, numBins: nBins, categorical: categorical,
-                            edges: edges, bins: bins, featureNames: reference?.featureNames)
+        return BinnedMatrix(rows: rows, cols: cols, numBins: nBins,
+                            requestedBins: reference?.requestedBins ?? params.numBins,
+                            categorical: categorical, edges: edges, bins: bins,
+                            featureNames: reference?.featureNames)
     }
 
     /// Rows `idx` of `m` (in that order), gathered on the GPU.
@@ -295,8 +310,139 @@ extension MacBooster {
         cb.commit()
         cb.waitUntilCompleted()
         return BinnedMatrix(rows: idx.count, cols: m.cols, numBins: m.numBins,
+                            requestedBins: m.requestedBins,
                             categorical: m.categorical, edges: m.edges, bins: out,
                             featureNames: m.featureNames)
+    }
+
+    /// Rows `rows` and columns `cols` of `m`, in those orders (nil: all of
+    /// them), without re-binning. Leading columns kept in place share `m`'s
+    /// memory when every row is kept; the rest is gathered on the GPU.
+    public func subset(_ m: BinnedMatrix, rows: [Int]?, cols: [Int]?) throws -> BinnedMatrix {
+        guard let cols else { return try rows.map { try subset(m, rows: $0) } ?? m }
+        guard !cols.isEmpty, cols.allSatisfy({ $0 >= 0 && $0 < m.cols }) else {
+            throw MacBoostError.invalidInput("subset columns must be non-empty and within 0..<\(m.cols)")
+        }
+        return try assemble(m, nil, columns: cols.map { UInt32($0) }, rows: rows)
+    }
+
+    /// Every column of `a`, then every column of `b` (same rows), without
+    /// re-binning. `a`'s memory is shared, not copied, when the result keeps
+    /// `a`'s bin count; `b`'s columns are gathered behind it.
+    public func hstack(_ a: BinnedMatrix, _ b: BinnedMatrix) throws -> BinnedMatrix {
+        guard a.rows == b.rows else {
+            throw MacBoostError.invalidInput("hstack: \(a.rows) rows and \(b.rows) rows")
+        }
+        guard a.requestedBins == b.requestedBins else {
+            throw MacBoostError.invalidInput(
+                "hstack: the matrices were binned with max_bin \(a.requestedBins) and \(b.requestedBins)")
+        }
+        return try assemble(a, b, columns: (0..<a.cols).map { UInt32($0) }
+                                         + (0..<b.cols).map { UInt32($0) | 0x8000_0000 }, rows: nil)
+    }
+
+    /// The matrix whose feature f is column `columns[f]` of `a` (bit 31 set:
+    /// of `b`), on rows `idx` (nil: all). It gets the bin count that binning
+    /// those columns from scratch would choose: 16 when each has at most 14
+    /// distinct edges and none is categorical, the requested count otherwise.
+    /// A column whose source used the other count is relabelled (the same row
+    /// groups in the same order, top and missing bins last), which is what
+    /// `Binner.compactLowCardinality` does and leaves every fit unchanged.
+    private func assemble(_ a: BinnedMatrix, _ b: BinnedMatrix?, columns: [UInt32],
+                          rows idx: [Int]?) throws -> BinnedMatrix {
+        if let idx {
+            guard !idx.isEmpty, idx.allSatisfy({ $0 >= 0 && $0 < a.rows }) else {
+                throw MacBoostError.invalidInput("subset rows must be non-empty and within 0..<\(a.rows)")
+            }
+        }
+        let rows = idx?.count ?? a.rows, cols = columns.count
+        func source(_ f: Int) -> (BinnedMatrix, Int) {
+            (columns[f] >> 31 == 0 ? a : b!, Int(columns[f] & 0x7FFF_FFFF))
+        }
+        var categorical = Set<Int>()
+        var distinct = [[Float]](repeating: [], count: cols)    // each numeric feature's edges, ascending
+        var fits16 = a.requestedBins > 16
+            && ProcessInfo.processInfo.environment["MACBOOST_BIN_AUTO"] != "0"
+        for f in 0..<cols {
+            let (m, c) = source(f)
+            if m.categorical.contains(c) { categorical.insert(f); fits16 = false; continue }
+            let ne = m.numBins - 2
+            for k in 0..<ne where distinct[f].last != m.edges[c * ne + k] {
+                distinct[f].append(m.edges[c * ne + k])
+            }
+            if distinct[f].count > 14 { fits16 = false }
+        }
+        let nBins = fits16 ? 16 : a.requestedBins
+        let ne = nBins - 2
+        var edges = [Float](repeating: 0, count: cols * ne)
+        var lut = [UInt8]()
+        for f in 0..<cols {
+            let (m, c) = source(f)
+            let sne = m.numBins - 2
+            if m.numBins == nBins {
+                for k in 0..<ne { edges[f * ne + k] = m.edges[c * sne + k] }
+                continue
+            }
+            guard !categorical.contains(f), distinct[f].count <= ne else {
+                throw MacBoostError.internalError("column \(c) cannot be relabelled to \(nBins) bins")
+            }
+            for k in 0..<ne { edges[f * ne + k] = distinct[f][min(k, distinct[f].count - 1)] }
+            if lut.isEmpty {
+                lut = (0..<cols * 256).map { UInt8($0 & 255) }
+            }
+            // Old bin -> new bin: the bin its upper edge falls in (bin_data's search).
+            for bin in 0..<256 {
+                var to = nBins - 1                                   // missing
+                if bin == m.numBins - 2 {
+                    to = nBins - 2                                   // above every edge
+                } else if bin < m.numBins - 2 {
+                    let v = m.edges[c * sne + bin]
+                    var lo = 0, hi = nBins - 2
+                    while lo < hi {
+                        let mid = (lo + hi) >> 1
+                        if v > edges[f * ne + mid] { lo = mid + 1 } else { hi = mid }
+                    }
+                    to = lo
+                }
+                lut[f * 256 + bin] = UInt8(to)
+            }
+        }
+        // Leading columns that are `a`'s own, in place and unchanged: whole
+        // tiles of them are `a`'s pages mapped again.
+        let tiles = (cols + 7) / 8
+        var kept = 0
+        if idx == nil && a.numBins == nBins {
+            while kept < min(cols, a.cols) && columns[kept] == UInt32(kept) { kept += 1 }
+        }
+        let keptTiles = kept == cols && cols == a.cols ? tiles : kept / 8
+        let keptBytes = keptTiles * rows * 8
+        let page = Int(getpagesize())
+        let (bins, shared) = engine.makeBuffer(sharing: a.bins, sharedBytes: keptBytes / page * page,
+                                               length: rows * tiles * 8)
+        if keptBytes > shared {
+            memcpy(bins.contents() + shared, a.bins.contents() + shared, keptBytes - shared)
+        }
+        if keptTiles < tiles {
+            let cb = engine.queue.makeCommandBuffer()!
+            engine.dispatch(cb, "take_columns",
+                            buffers: [a.bins, (b ?? a).bins, bins, engine.makeBuffer(columns),
+                                      engine.makeBuffer(idx?.map { UInt32($0) } ?? [0]),
+                                      engine.makeBuffer(lut.isEmpty ? [0] : lut)],
+                            params: TakeParams(srcRows: UInt32(a.rows), dstRows: UInt32(rows),
+                                               dstCols: UInt32(cols), firstTile: UInt32(keptTiles),
+                                               flags: (idx == nil ? 0 : 1) | (lut.isEmpty ? 0 : 2)),
+                            grid: MTLSize(width: rows, height: tiles - keptTiles, depth: 1),
+                            threadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            cb.commit()
+            cb.waitUntilCompleted()
+        }
+        var names: [String]?
+        if a.featureNames != nil && b?.featureNames != nil || b == nil && a.featureNames != nil {
+            names = (0..<cols).map { let (m, c) = source($0); return m.featureNames![c] }
+        }
+        return BinnedMatrix(rows: rows, cols: cols, numBins: nBins, requestedBins: a.requestedBins,
+                            categorical: categorical, edges: edges, bins: bins,
+                            featureNames: names, sharedBytes: shared)
     }
 
     /// Train on a binned matrix. `validBinned`, when given, must share the
@@ -306,6 +452,7 @@ extension MacBooster {
     public func fit(binned m: BinnedMatrix, labels: [Float], weights: [Float]? = nil,
                     valid: EvalSet? = nil, validBinned: BinnedMatrix? = nil,
                     earlyStoppingRounds: Int = 0, evalEvery: Int = 0,
+                    initModel: MacBooster? = nil,
                     progress: ((String) -> Void)? = nil) throws -> FitTimings {
         if featureNames == nil { featureNames = m.featureNames }
         var v = valid
@@ -326,10 +473,13 @@ extension MacBooster {
         return try fitImpl(X: nil, prebinned: nil, gpuBinned: m.gpuBinned, rows: m.rows,
                            cols: m.cols, labels: labels, weights: weights, valid: v,
                            earlyStoppingRounds: earlyStoppingRounds, evalEvery: evalEvery,
-                           initModel: nil, progress: progress)
+                           initModel: initModel, progress: progress)
     }
 }
 
+struct TakeParams {
+    var srcRows: UInt32; var dstRows: UInt32; var dstCols: UInt32; var firstTile: UInt32; var flags: UInt32
+}
 struct CodeBinParams { var numSamples: UInt32; var numFeatures: UInt32; var rowStride: UInt32; var colStride: UInt32 }
 struct GatherParams { var srcRows: UInt32; var dstRows: UInt32; var numTiles: UInt32 }
 

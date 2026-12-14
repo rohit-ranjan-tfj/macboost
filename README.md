@@ -45,13 +45,18 @@ Accuracy is unaffected.
 
 ## Optional extras
 
-- `macboost.Dataset(X, ...)`: bin once on the GPU and reuse across fits;
-  `ds.subset(rows)` for folds without re-binning; uint8/int8 input is binned without
-  widening to float.
+- `macboost.Dataset(X, ...)`: bin once on the GPU and reuse across fits; uint8/int8
+  input is binned without widening to float. Further Datasets are built from the bins
+  instead of binning again, and each fits exactly like one binned from the same values:
+  - `ds.subset(rows, cols)`: folds and feature sets.
+  - `ds.add_columns(X_new)` and `Dataset.hstack([a, b])`: more columns. The first
+    Dataset's memory is shared rather than copied, so a baseline and its variants fit in
+    memory together.
+- `fit(dataset, init_model=model)`: continue training on a Dataset, not only on raw `X`.
 - `metric="corr"` / `"spearman"`, optionally averaged over segments (`eval_segment=`), and
   `macboost.segment_scores(...)`.
 - `macboost.fit_many(estimators, X, y)`: fits several models concurrently on one
-  shared binned dataset.
+  shared binned dataset; `y` may be a list with one target per estimator.
 - Validation scoring overlaps the next trees' GPU work (same results, less waiting).
 
 ## Speed

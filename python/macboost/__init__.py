@@ -102,8 +102,11 @@ def _canonical(name):
 
 class Dataset:
     """Bin once, train many (fork). The features are binned on the GPU when the
-    Dataset is built and stay there; every fit on it (or on a `subset` of its
-    rows, e.g. one fold) skips binning.
+    Dataset is built and stay there; every fit on it skips binning. So does
+    every fit on a `subset` of its rows or columns (a fold, a feature set) and
+    on Datasets put side by side with `hstack` or `add_columns`: those are
+    built from the bins, fit exactly like a Dataset binned from the same
+    values, and share memory with the Dataset they come from where they can.
 
     X: float array (NaN = missing), or uint8 / int8 integer codes, which are
     binned straight from the 8-bit values and never widened to float: a
@@ -136,6 +139,7 @@ class Dataset:
         if missing_code is None and reference is not None:
             missing_code = reference._missing_code      # same codes, same meaning
         self._missing_code = missing_code
+        self._bin_mode = str(bin_mode) if reference is None else reference._bin_mode
         cfg = {"num_bins": int(max_bin), "bin_mode": str(bin_mode)}
         if categorical_features:
             cfg["categorical_features"] = [int(f) for f in categorical_features]
@@ -179,31 +183,92 @@ class Dataset:
     def shape(self):
         return (self._handle.rows, self._handle.cols)
 
-    def subset(self, rows):
-        """These rows (indices or a boolean mask), binned already: no re-binning.
-        Labels, weights and segments follow; query groups follow when the rows keep
-        whole groups contiguous."""
-        idx = np.asarray(rows)
-        if idx.dtype == bool:
-            if idx.shape[0] != self.num_row:
-                raise ValueError("boolean mask length differs from the Dataset")
-            idx = np.flatnonzero(idx)
-        idx = idx.astype(np.int64).ravel()
+    @property
+    def nbytes(self):
+        """Bytes of the binned matrix: one per value, columns padded to a multiple of 8."""
+        return self._handle.nbytes
+
+    @property
+    def shared_nbytes(self):
+        """How many of those bytes are the memory of the Dataset this one was built
+        from (`hstack`, `add_columns`, a column `subset`), mapped again, not copied."""
+        return self._handle.shared_nbytes
+
+    def subset(self, rows=None, cols=None):
+        """These rows and columns (indices or boolean masks; None keeps all), binned
+        already: no re-binning. Labels, weights and segments follow the rows; query
+        groups follow when the rows keep whole groups contiguous.
+
+        A fit on the result equals a fit on a Dataset binned from those columns alone.
+        The result is a copy the size of what was selected, with one exception: when
+        every row is kept, the leading columns that stay in place (cols = 0, 1, 2, ...)
+        share this Dataset's memory."""
+        def index(v, n, what):
+            if v is None:
+                return None
+            idx = np.asarray(v)
+            if idx.dtype == bool:
+                if idx.shape[0] != n:
+                    raise ValueError(f"boolean {what} mask length differs from the Dataset")
+                idx = np.flatnonzero(idx)
+            return idx.astype(np.int64).ravel()
+        idx, cidx = index(rows, self.num_row, "row"), index(cols, self.num_col, "column")
         out = Dataset.__new__(Dataset)
-        out._handle = _core.dataset_subset(self._handle, idx)
-        out._missing_code = self._missing_code
-        group = None
-        if self.group is not None:
+        out._handle = (self._handle if idx is None and cidx is None
+                       else _core.dataset_take(self._handle, idx, cidx))
+        out._missing_code, out._bin_mode = self._missing_code, self._bin_mode
+        group = self.group
+        if idx is None:
+            idx = slice(None)
+        elif group is not None:
             gid = np.repeat(np.arange(len(self.group)), self.group)[idx]
             starts = np.flatnonzero(np.r_[True, gid[1:] != gid[:-1]])
             if len(np.unique(gid)) != len(starts):
                 raise ValueError("subset splits or reorders query groups")
             group = np.diff(np.r_[starts, len(idx)])
+        names = self.feature_names
+        if names is not None and cidx is not None:
+            names = [names[c] for c in cidx]
         out._set_meta(None if self.label is None else self.label[idx],
                       None if self.weight is None else self.weight[idx],
-                      group, None if self.segment is None else self.segment[idx],
-                      self.feature_names)
+                      group, None if self.segment is None else self.segment[idx], names)
         return out
+
+    @staticmethod
+    def hstack(datasets):
+        """The columns of several Datasets side by side (same rows, same max_bin),
+        binned already: no re-binning. Label, weight, group and segment are the first
+        Dataset's.
+
+        A fit on the result equals a fit on a Dataset binned from the concatenated
+        matrix. The first Dataset's memory is shared, not copied, as long as the result
+        keeps its bin count (`num_bins`: 16 when every column has at most 15 distinct
+        values, else max_bin); the other Datasets' columns are copied in behind it."""
+        datasets = list(datasets)
+        if not datasets:
+            raise ValueError("hstack needs at least one Dataset")
+        first = datasets[0]
+        handle = first._handle
+        for d in datasets[1:]:
+            handle = _core.dataset_hstack(handle, d._handle)
+        out = Dataset.__new__(Dataset)
+        out._handle = handle
+        out._missing_code, out._bin_mode = first._missing_code, first._bin_mode
+        names = None
+        if all(d.feature_names is not None for d in datasets):
+            names = [n for d in datasets for n in d.feature_names]
+        out._set_meta(first.label, first.weight, first.group, first.segment, names)
+        return out
+
+    def add_columns(self, X, *, categorical_features=None, feature_names=None):
+        """A new Dataset: this one with the columns of X behind it. X is binned the way
+        this Dataset was (max_bin, bin_mode, missing_code) and joined with `hstack`, so
+        this Dataset's memory is shared, not copied, and stays usable on its own.
+        categorical_features indexes the columns of X."""
+        extra = Dataset(X, max_bin=self._handle.max_bin, bin_mode=self._bin_mode,
+                        categorical_features=categorical_features,
+                        missing_code=self._missing_code, feature_names=feature_names)
+        return Dataset.hstack([self, extra])
 
     def __repr__(self):
         return f"Dataset({self.num_row} x {self.num_col}, {self.num_bins} bins)"
@@ -268,15 +333,23 @@ def fit_many(estimators, X, y=None, *, n_jobs=None, **fit_kwargs):
     waits overlap the others' GPU work: small and medium datasets, which
     leave the GPU idle between dependent kernels, gain the most. Every model
     equals its own sequential fit exactly. fit_kwargs go to every fit
-    (eval_set, sample_weight, ...)."""
+    (eval_set, sample_weight, ...).
+
+    y may be a list with one target per estimator (a regressor and a classifier
+    on the same rows), and X a list with one Dataset per estimator."""
     import concurrent.futures as _cf
     estimators = list(estimators)
     if not estimators:
         return []
+    n = len(estimators)
+    each_X = (isinstance(X, (list, tuple)) and len(X) == n
+              and all(isinstance(d, Dataset) for d in X))
+    each_y = (isinstance(y, (list, tuple)) and len(y) == n
+              and all(v is None or np.ndim(v) >= 1 for v in y))
     data, target = X, y
     key = lambda e: (e.max_bin, getattr(e, "bin_mode", "quantile"),
                      tuple(e.categorical_features or ()))
-    if (not isinstance(X, Dataset) and len(estimators) > 1
+    if (not each_X and not isinstance(X, Dataset) and len(estimators) > 1
             and len({key(e) for e in estimators}) == 1
             and not any(e.projection is not None or e.feature_selection for e in estimators)
             and fit_kwargs.get("init_model") is None):
@@ -291,7 +364,8 @@ def fit_many(estimators, X, y=None, *, n_jobs=None, **fit_kwargs):
                                                         _interop.to_numpy(ev[1])))
     jobs = n_jobs or min(4, len(estimators))
     with _cf.ThreadPoolExecutor(max_workers=jobs) as pool:
-        futs = [pool.submit(e.fit, data, target, **fit_kwargs) for e in estimators]
+        futs = [pool.submit(e.fit, data[i] if each_X else data, target[i] if each_y else target,
+                            **fit_kwargs) for i, e in enumerate(estimators)]
         return [f.result() for f in futs]
 
 
@@ -553,13 +627,16 @@ class _BaseBooster:
 
         X may be a Dataset (bin once, train many): y and sample_weight then
         default to its label and weight. eval_set may hold a Dataset built
-        with reference=X. eval_segment: per-row segment ids of the eval set, for
+        with reference=X. init_model: a fitted model (or a saved one's path) to
+        continue from; on a Dataset its split thresholds must be the Dataset's
+        bin edges, as they are when it was fitted on the same binning.
+        eval_segment: per-row segment ids of the eval set, for
         the per-segment metrics (metric="corr" / "spearman": mean over segments);
         defaults to the eval Dataset's segment."""
         ds = X if isinstance(X, Dataset) else None
         if ds is not None:
-            if init_model is not None or self.feature_selection:
-                raise ValueError("init_model and feature_selection need raw X, not a Dataset")
+            if self.feature_selection:
+                raise ValueError("feature_selection needs raw X, not a Dataset")
             y = ds.label if y is None else y
             sample_weight = ds.weight if sample_weight is None else sample_weight
             if self.projection is not None:

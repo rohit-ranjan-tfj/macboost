@@ -107,6 +107,15 @@ def _configure(_lib):
         _lib.macboost_dataset_subset.restype = _vp
         _lib.macboost_dataset_subset.argtypes = [_vp, ctypes.POINTER(ctypes.c_int64),
                                                  ctypes.c_int64, _c_char_pp]
+        if hasattr(_lib, "macboost_dataset_take"):
+            _i64_p = ctypes.POINTER(ctypes.c_int64)
+            _lib.macboost_dataset_take.restype = _vp
+            _lib.macboost_dataset_take.argtypes = [_vp, _i64_p, ctypes.c_int64, _i64_p,
+                                                   ctypes.c_int64, _c_char_pp]
+            _lib.macboost_dataset_hstack.restype = _vp
+            _lib.macboost_dataset_hstack.argtypes = [_vp, _vp, _c_char_pp]
+            _lib.macboost_dataset_memory.restype = None
+            _lib.macboost_dataset_memory.argtypes = [_vp, _i64_p]
         _lib.macboost_train_binned.restype = _vp
         _lib.macboost_train_binned.argtypes = [ctypes.c_char_p, _vp, _f32_p, _f32_p, _vp,
                                                _f32_p, ctypes.c_int64, _f32_p,
@@ -250,6 +259,10 @@ class _DSHandle:
         shape = (ctypes.c_int64 * 3)()
         _lib.macboost_dataset_shape(ptr, shape)
         self.rows, self.cols, self.num_bins = int(shape[0]), int(shape[1]), int(shape[2])
+        self.nbytes, self.shared_nbytes, self.max_bin = 0, 0, self.num_bins
+        if hasattr(_lib, "macboost_dataset_memory"):           # absent from older native builds
+            _lib.macboost_dataset_memory(ptr, shape)
+            self.nbytes, self.shared_nbytes, self.max_bin = (int(v) for v in shape)
 
     def __del__(self):
         if getattr(self, "ptr", None):
@@ -284,11 +297,25 @@ def dataset_create(config: dict, X, reference: "_DSHandle | None" = None) -> _DS
     return _DSHandle(ptr)
 
 
-def dataset_subset(ds: _DSHandle, rows) -> _DSHandle:
-    idx = np.ascontiguousarray(np.asarray(rows, dtype=np.int64).ravel())
+def dataset_take(ds: _DSHandle, rows=None, cols=None) -> _DSHandle:
+    """Rows and columns of a dataset (index arrays; None keeps all), without re-binning."""
+    def arg(v):
+        if v is None:
+            return None, None, 0
+        idx = np.ascontiguousarray(np.asarray(v, dtype=np.int64).ravel())
+        return idx, idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), len(idx)
+    (_r, r_ptr, nr), (_c, c_ptr, nc) = arg(rows), arg(cols)       # _r, _c keep the arrays alive
     err = ctypes.c_char_p()
-    ptr = _lib.macboost_dataset_subset(ds.ptr, idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-                                       len(idx), ctypes.byref(err))
+    ptr = _lib.macboost_dataset_take(ds.ptr, r_ptr, nr, c_ptr, nc, ctypes.byref(err))
+    if not ptr:
+        raise MacBoostError(_take_error(err))
+    return _DSHandle(ptr)
+
+
+def dataset_hstack(a: _DSHandle, b: _DSHandle) -> _DSHandle:
+    """The columns of a, then of b; a's memory is shared where its bin count is kept."""
+    err = ctypes.c_char_p()
+    ptr = _lib.macboost_dataset_hstack(a.ptr, b.ptr, ctypes.byref(err))
     if not ptr:
         raise MacBoostError(_take_error(err))
     return _DSHandle(ptr)
