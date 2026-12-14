@@ -1477,9 +1477,9 @@ public final class MacBooster {
                 }
             }
             let numEdges = dataBins - 1
-            let cb = engine.queue.makeCommandBuffer()!
-            let e = engine.beginCompute(cb)
-            for (t, tr) in im.trees.enumerated() {
+            // Every threshold is looked up before the encoder exists: a throw past an
+            // open encoder would release it without endEncoding, which aborts the process.
+            let treeSplits: [[NodeSplit]] = try im.trees.map { tr in
                 let nodes = tr.feature.count
                 var splits = [NodeSplit](repeating: NodeSplit(feature: -1, bin: 0, flags: 0), count: nodes)
                 for n in 0..<nodes where tr.feature[n] >= 0 {
@@ -1496,6 +1496,13 @@ public final class MacBooster {
                     }
                     splits[n] = NodeSplit(feature: tr.feature[n], bin: UInt32(bin), flags: UInt32(tr.flags[n]))
                 }
+                return splits
+            }
+            let cb = engine.queue.makeCommandBuffer()!
+            let e = engine.beginCompute(cb)
+            for (t, tr) in im.trees.enumerated() {
+                let nodes = tr.feature.count
+                let splits = treeSplits[t]
                 var depth = 0
                 while (2 << (depth + 1)) - 1 <= nodes { depth += 1 }
                 let masks = engine.makeBuffer(tr.catMask.isEmpty ? [UInt32](repeating: 0, count: nodes * 8)
