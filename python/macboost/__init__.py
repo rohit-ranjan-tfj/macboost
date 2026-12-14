@@ -41,8 +41,9 @@ except ImportError:
 
 from .projection import Projection
 
+
 __all__ = ["MacBoostRegressor", "MacBoostClassifier", "MacBoostRanker", "MacBoostError", "Dataset",
-           "fit_many", "era_scores", "EraScores",
+           "fit_many", "segment_scores", "SegmentScores",
            "Projection"]
 __version__ = "1.6.3"
 
@@ -102,7 +103,7 @@ def _canonical(name):
 class Dataset:
     """Bin once, train many (fork). The features are binned on the GPU when the
     Dataset is built and stay there; every fit on it (or on a `subset` of its
-    rows, e.g. one era fold) skips binning.
+    rows, e.g. one fold) skips binning.
 
     X: float array (NaN = missing), or uint8 / int8 integer codes, which are
     binned straight from the 8-bit values and never widened to float: a
@@ -119,11 +120,11 @@ class Dataset:
     reference: another Dataset whose binning to reuse (validation / test sets:
     `Dataset(Xv, yv, reference=train)`).
 
-    label / weight / group (query group sizes, ranking) / era (per-row group
-    ids, e.g. eras, for per-era metrics) travel with the rows.
+    label / weight / group (query group sizes, ranking) / segment (one id per row;
+    metric="corr" / "spearman" is then the mean over segments) travel with the rows.
     """
 
-    def __init__(self, X, label=None, *, weight=None, group=None, era=None,
+    def __init__(self, X, label=None, *, weight=None, group=None, segment=None,
                  reference=None, max_bin=256, bin_mode="quantile",
                  categorical_features=None, missing_code=None, feature_names=None):
         if not _core.native_available():
@@ -142,9 +143,9 @@ class Dataset:
             cfg["missing_code"] = int(missing_code)
         self._handle = _core.dataset_create(
             cfg, X, None if reference is None else reference._handle)
-        self._set_meta(label, weight, group, era, names)
+        self._set_meta(label, weight, group, segment, names)
 
-    def _set_meta(self, label, weight, group, era, names):
+    def _set_meta(self, label, weight, group, segment, names):
         n = self._handle.rows
         def arr(v, what, dtype=np.float32):
             if v is None:
@@ -155,7 +156,7 @@ class Dataset:
             return a
         self.label = arr(label, "label")
         self.weight = arr(weight, "weight")
-        self.era = arr(era, "era", np.int64) if era is not None else None
+        self.segment = arr(segment, "segment", np.int64) if segment is not None else None
         self.group = None if group is None else np.asarray(group, dtype=np.int64)
         if self.group is not None and int(self.group.sum()) != n:
             raise ValueError(f"group sizes sum to {int(self.group.sum())}, the Dataset has {n} rows")
@@ -180,7 +181,7 @@ class Dataset:
 
     def subset(self, rows):
         """These rows (indices or a boolean mask), binned already: no re-binning.
-        Labels, weights and eras follow; query groups follow when the rows keep
+        Labels, weights and segments follow; query groups follow when the rows keep
         whole groups contiguous."""
         idx = np.asarray(rows)
         if idx.dtype == bool:
@@ -200,7 +201,7 @@ class Dataset:
             group = np.diff(np.r_[starts, len(idx)])
         out._set_meta(None if self.label is None else self.label[idx],
                       None if self.weight is None else self.weight[idx],
-                      group, None if self.era is None else self.era[idx],
+                      group, None if self.segment is None else self.segment[idx],
                       self.feature_names)
         return out
 
@@ -208,41 +209,41 @@ class Dataset:
         return f"Dataset({self.num_row} x {self.num_col}, {self.num_bins} bins)"
 
 
-class EraScores:
-    """Per-era correlation summary: eras, per_era, mean, std, sharpe
-    (mean / std), and max_drawdown of the cumulative per-era score."""
+class SegmentScores:
+    """Per-segment correlation summary: segments, per_segment, mean, std, sharpe
+    (mean / std), and max_drawdown of the cumulative per-segment score."""
 
-    def __init__(self, eras, per_era):
-        self.eras = eras
-        self.per_era = per_era
-        self.mean = float(np.mean(per_era)) if len(per_era) else float("nan")
-        self.std = float(np.std(per_era, ddof=1)) if len(per_era) > 1 else float("nan")
+    def __init__(self, segments, per_segment):
+        self.segments = segments
+        self.per_segment = per_segment
+        self.mean = float(np.mean(per_segment)) if len(per_segment) else float("nan")
+        self.std = float(np.std(per_segment, ddof=1)) if len(per_segment) > 1 else float("nan")
         self.sharpe = self.mean / self.std if self.std and self.std > 0 else float("nan")
-        cum = np.cumsum(per_era)
+        cum = np.cumsum(per_segment)
         self.max_drawdown = float(np.max(np.maximum.accumulate(np.r_[0.0, cum])[1:] - cum)) \
-            if len(per_era) else float("nan")
+            if len(per_segment) else float("nan")
 
     def __repr__(self):
-        return (f"EraScores({len(self.eras)} eras: mean {self.mean:.5f}, std {self.std:.5f}, "
+        return (f"SegmentScores({len(self.segments)} segments: mean {self.mean:.5f}, std {self.std:.5f}, "
                 f"sharpe {self.sharpe:.3f}, max_drawdown {self.max_drawdown:.5f})")
 
 
-def era_scores(y_true, y_pred, era, method="spearman"):
-    """Correlation of predictions and targets within each era:
+def segment_scores(y_true, y_pred, segment, method="spearman"):
+    """Correlation of predictions and targets within each segment:
     method "spearman" (rank, ties averaged) or "pearson".
-    Eras where either side is constant are skipped. Matches the per-era
+    Segments where either side is constant are skipped. Matches the per-segment
     metric="corr" / "spearman" used for early stopping."""
     from scipy.stats import rankdata
     y_true = np.asarray(_interop.to_numpy(y_true), dtype=np.float64).ravel()
     y_pred = np.asarray(_interop.to_numpy(y_pred), dtype=np.float64).ravel()
-    era = np.asarray(_interop.to_numpy(era)).ravel()
-    if not (len(y_true) == len(y_pred) == len(era)):
-        raise ValueError("y_true, y_pred and era must have the same length")
+    segment = np.asarray(_interop.to_numpy(segment)).ravel()
+    if not (len(y_true) == len(y_pred) == len(segment)):
+        raise ValueError("y_true, y_pred and segment must have the same length")
     if method not in ("spearman", "pearson"):
         raise ValueError("method must be 'spearman' or 'pearson'")
-    order = np.argsort(era, kind="stable")
-    uniq, starts = np.unique(era[order], return_index=True)
-    bounds = np.r_[starts, len(era)]
+    order = np.argsort(segment, kind="stable")
+    uniq, starts = np.unique(segment[order], return_index=True)
+    bounds = np.r_[starts, len(segment)]
     keep, vals = [], []
     for k, e in enumerate(uniq):
         idx = order[bounds[k]:bounds[k + 1]]
@@ -254,7 +255,7 @@ def era_scores(y_true, y_pred, era, method="spearman"):
         if den > 0:
             keep.append(e)
             vals.append(float((a * b).sum() / den))
-    return EraScores(np.asarray(keep), np.asarray(vals))
+    return SegmentScores(np.asarray(keep), np.asarray(vals))
 
 
 def fit_many(estimators, X, y=None, *, n_jobs=None, **fit_kwargs):
@@ -295,12 +296,12 @@ def fit_many(estimators, X, y=None, *, n_jobs=None, **fit_kwargs):
 
 
 def _dataset_eval(ev):
-    """eval_set entry -> (X, y, eras) with a Dataset's handle and metadata."""
+    """eval_set entry -> (X, y, segments) with a Dataset's handle and metadata."""
     if isinstance(ev, Dataset):
-        return ev._handle, ev.label, ev.era
+        return ev._handle, ev.label, ev.segment
     Xv, yv = ev
     if isinstance(Xv, Dataset):
-        return Xv._handle, (Xv.label if yv is None else _interop.to_numpy(yv)), Xv.era
+        return Xv._handle, (Xv.label if yv is None else _interop.to_numpy(yv)), Xv.segment
     return _interop.to_numpy(Xv), _interop.to_numpy(yv), None
 
 
@@ -537,7 +538,7 @@ class _BaseBooster:
                                 else self.selection_rounds)
 
     def fit(self, X, y=None, eval_set=None, early_stopping_rounds=None, eval_every=0,
-            sample_weight=None, init_model=None, eval_era=None):
+            sample_weight=None, init_model=None, eval_segment=None):
         if not _core.native_available():
             raise MacBoostError(
                 "training requires the native Metal core (Apple silicon, "
@@ -552,9 +553,9 @@ class _BaseBooster:
 
         X may be a Dataset (bin once, train many): y and sample_weight then
         default to its label and weight. eval_set may hold a Dataset built
-        with reference=X. eval_era: per-row era ids of the eval set, for
-        the per-era metrics (metric="corr" / "spearman": mean over eras);
-        defaults to the eval Dataset's era."""
+        with reference=X. eval_segment: per-row segment ids of the eval set, for
+        the per-segment metrics (metric="corr" / "spearman": mean over segments);
+        defaults to the eval Dataset's segment."""
         ds = X if isinstance(X, Dataset) else None
         if ds is not None:
             if init_model is not None or self.feature_selection:
@@ -575,11 +576,11 @@ class _BaseBooster:
                 raise ValueError("only a single eval_set is supported")
             eval_set = eval_set[0]
         if eval_set is not None:
-            Xv, yv, ev_era = _dataset_eval(eval_set)
+            Xv, yv, ev_segment = _dataset_eval(eval_set)
             if yv is None:
                 raise ValueError("the eval Dataset has no label")
             eval_set = (Xv, yv)
-            eval_era = ev_era if eval_era is None else eval_era
+            eval_segment = ev_segment if eval_segment is None else eval_segment
         rounds = (self.early_stopping_rounds if early_stopping_rounds is None
                   else early_stopping_rounds)
         if rounds and eval_set is None:
@@ -597,11 +598,11 @@ class _BaseBooster:
         cfg = self._config(rounds, eval_every)
         if self.feature_selection:
             cfg["allowed_features"] = [int(f) for f in keep]
-        if eval_era is not None and eval_set is not None:
-            era = np.asarray(_interop.to_numpy(eval_era)).ravel()
-            if len(era) != len(np.asarray(eval_set[1])):
-                raise ValueError("eval_era must have one id per eval_set row")
-            cfg["valid_eras"] = np.unique(era, return_inverse=True)[1].astype(int).tolist()
+        if eval_segment is not None and eval_set is not None:
+            segment = np.asarray(_interop.to_numpy(eval_segment)).ravel()
+            if len(segment) != len(np.asarray(eval_set[1])):
+                raise ValueError("eval_segment must have one id per eval_set row")
+            cfg["valid_segments"] = np.unique(segment, return_inverse=True)[1].astype(int).tolist()
         if ds is not None and ds.feature_names and getattr(self, "feature_names_in_", None) is None:
             self.feature_names_in_ = np.asarray(ds.feature_names, dtype=object)
         y = self._encode_labels(y)

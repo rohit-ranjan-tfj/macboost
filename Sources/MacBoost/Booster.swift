@@ -133,7 +133,7 @@ public enum EvalMetric: String, CaseIterable {
     case multiLogloss = "multi_logloss"
     case ndcg, map
     /// Pearson / Spearman correlation of predictions and labels (fork); with
-    /// eval eras, the mean over eras.
+    /// eval segments, the mean over segments.
     case corr, spearman
 }
 
@@ -168,8 +168,8 @@ public struct EvalSet {
     /// Ranking: query group sizes (contiguous rows) and optional per-group weights.
     public var groups: [Int]?
     public var groupWeights: [Float]?
-    /// Per-row group ids (eras) for per-group metrics (corr, spearman).
-    public var eras: [Int32]?
+    /// Per-row group ids (segments) for per-group metrics (corr, spearman).
+    public var segments: [Int32]?
     /// Already-binned rows (fork: MacBooster.fit(binned:validBinned:)); then
     /// featureMajor is unused.
     var binned: MTLBuffer?
@@ -715,12 +715,12 @@ public final class MacBooster {
             guard v.labels.count == v.rows * nTargets else {
                 throw MacBoostError.invalidInput("valid labels/rows mismatch")
             }
-            if let e = v.eras {
+            if let e = v.segments {
                 guard e.count == v.rows, e.allSatisfy({ $0 >= 0 }) else {
-                    throw MacBoostError.invalidInput("eval eras need one id >= 0 per validation row")
+                    throw MacBoostError.invalidInput("eval segments need one id >= 0 per validation row")
                 }
                 guard nTargets == 1 && params.objective != .multiclass else {
-                    throw MacBoostError.invalidInput("per-era metrics need a single-output model")
+                    throw MacBoostError.invalidInput("per-segment metrics need a single-output model")
                 }
             }
             try validateLabels(v.labels)
@@ -2585,7 +2585,7 @@ public final class MacBooster {
                         ? multiclassLogloss(predsPtr: vpPtr, labels: v.labels, rows: v.rows, K: K)
                         : evalMetric(predsPtr: vpPtr, labels: v.labels, rows: v.rows * K,
                                      groupPtr: validGroupPtr, groupWeights: v.groupWeights,
-                                     eras: v.eras))
+                                     segments: v.segments))
                 evalHistory.append(vm)
                 if metricHigherIsBetter ? vm > bestMetric : vm < bestMetric {
                     bestMetric = vm; bestIter = r; staleRounds = 0
@@ -2817,10 +2817,10 @@ public final class MacBooster {
     }
 
     private func evalMetric(predsPtr: UnsafeMutablePointer<Float>, labels: [Float], rows: Int,
-                            groupPtr: [Int], groupWeights: [Float]?, eras: [Int32]? = nil) -> Float {
+                            groupPtr: [Int], groupWeights: [Float]?, segments: [Int32]? = nil) -> Float {
         labels.withUnsafeBufferPointer { lp in
             evalMetricRaw(predsPtr: predsPtr, labelsPtr: lp.baseAddress!, rows: rows,
-                          groupPtr: groupPtr, groupWeights: groupWeights, eras: eras)
+                          groupPtr: groupPtr, groupWeights: groupWeights, segments: segments)
         }
     }
 
@@ -2855,19 +2855,19 @@ public final class MacBooster {
         return sab / (saa * sbb).squareRoot()
     }
 
-    /// Mean per-era correlation (or the whole set's without eras).
-    static func eraCorrelation(_ p: UnsafePointer<Float>, _ y: UnsafePointer<Float>, rows: Int,
-                               eras: [Int32]?, spearman: Bool) -> Float {
-        guard let eras, eras.count == rows else {
+    /// Mean per-segment correlation (or the whole set's without segments).
+    static func segmentCorrelation(_ p: UnsafePointer<Float>, _ y: UnsafePointer<Float>, rows: Int,
+                               segments: [Int32]?, spearman: Bool) -> Float {
+        guard let segments, segments.count == rows else {
             return Float(correlation(p, y, Array(0..<rows), spearman: spearman) ?? 0)
         }
-        let nEras = Int(eras.max() ?? 0) + 1
-        var members = [[Int]](repeating: [], count: nEras)
-        for i in 0..<rows { members[Int(eras[i])].append(i) }
-        var vals = [Double?](repeating: nil, count: nEras)
+        let nSegments = Int(segments.max() ?? 0) + 1
+        var members = [[Int]](repeating: [], count: nSegments)
+        for i in 0..<rows { members[Int(segments[i])].append(i) }
+        var vals = [Double?](repeating: nil, count: nSegments)
         vals.withUnsafeMutableBufferPointer { vp in
             let vb = vp.baseAddress!
-            DispatchQueue.concurrentPerform(iterations: nEras) { e in
+            DispatchQueue.concurrentPerform(iterations: nSegments) { e in
                 vb[e] = correlation(p, y, members[e], spearman: spearman)
             }
         }
@@ -2877,10 +2877,10 @@ public final class MacBooster {
 
     private func evalMetricRaw(predsPtr: UnsafePointer<Float>, labelsPtr: UnsafePointer<Float>,
                                rows: Int, groupPtr: [Int] = [], groupWeights: [Float]? = nil,
-                               eras: [Int32]? = nil) -> Float {
+                               segments: [Int32]? = nil) -> Float {
         switch effectiveMetric {
         case .corr, .spearman:
-            return Self.eraCorrelation(predsPtr, labelsPtr, rows: rows, eras: eras,
+            return Self.segmentCorrelation(predsPtr, labelsPtr, rows: rows, segments: segments,
                                        spearman: effectiveMetric == .spearman)
         case .ndcg, .map:
             return Ranking.metric(effectiveMetric == .map ? .map : .ndcg, preds: predsPtr,

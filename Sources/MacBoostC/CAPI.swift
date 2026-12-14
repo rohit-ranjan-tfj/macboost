@@ -54,7 +54,7 @@ private struct CConfig: Codable {
     var booster: String?
     var bin_mode: String?
     var missing_code: Int?
-    var valid_eras: [Int32]?
+    var valid_segments: [Int32]?
     var rate_drop: Float?
     var skip_drop: Float?
     var one_drop: Bool?
@@ -248,7 +248,7 @@ public func macboost_train_ex(
                 labels: Array(UnsafeBufferPointer(start: yValid, count: Int(validRows) * nT)))
             evalSet?.groups = cfg.valid_group
             evalSet?.groupWeights = cfg.valid_group_weights
-            evalSet?.eras = cfg.valid_eras
+            evalSet?.segments = cfg.valid_segments
         }
         let verbose = cfg.verbose ?? false
         let weights = w.map { Array(UnsafeBufferPointer(start: $0, count: Int(rows))) }
@@ -377,7 +377,7 @@ public func macboost_train_binned(
                               labels: Array(UnsafeBufferPointer(start: yValid, count: Int(validRows) * nT)))
             evalSet?.groups = cfg.valid_group
             evalSet?.groupWeights = cfg.valid_group_weights
-            evalSet?.eras = cfg.valid_eras
+            evalSet?.segments = cfg.valid_segments
         }
         let verbose = cfg.verbose ?? false
         try b.fit(binned: m, labels: Y, weights: weights, valid: evalSet, validBinned: vb,

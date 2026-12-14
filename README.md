@@ -48,8 +48,8 @@ Accuracy is unaffected.
 - `macboost.Dataset(X, ...)`: bin once on the GPU and reuse across fits;
   `ds.subset(rows)` for folds without re-binning; uint8/int8 input is binned without
   widening to float.
-- `metric="corr"` / `"spearman"`, optionally averaged over groups (`eval_era=`), and
-  `macboost.era_scores(...)`.
+- `metric="corr"` / `"spearman"`, optionally averaged over segments (`eval_segment=`), and
+  `macboost.segment_scores(...)`.
 - `macboost.fit_many(estimators, X, y)`: fits several models concurrently on one
   shared binned dataset.
 - Validation scoring overlaps the next trees' GPU work (same results, less waiting).
