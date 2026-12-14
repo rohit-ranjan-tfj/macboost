@@ -288,27 +288,79 @@ public func macboost_dataset_create(
     _ rowMajor: Int32, _ dtype: Int32, _ reference: UnsafeMutableRawPointer?,
     _ err: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
 ) -> UnsafeMutableRawPointer? {
+    macboost_dataset_create_rows(paramsJSON, x, rows, cols, rowMajor, dtype, reference, nil, 0, err)
+}
+
+/// macboost_dataset_create with the edges computed from `edgeRows` only
+/// (nullable: every row); every row is binned with them.
+@_cdecl("macboost_dataset_create_rows")
+public func macboost_dataset_create_rows(
+    _ paramsJSON: UnsafePointer<CChar>?, _ x: UnsafeRawPointer?, _ rows: Int64, _ cols: Int64,
+    _ rowMajor: Int32, _ dtype: Int32, _ reference: UnsafeMutableRawPointer?,
+    _ edgeRows: UnsafePointer<Int64>?, _ nEdgeRows: Int64,
+    _ err: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> UnsafeMutableRawPointer? {
     do {
         guard let x, rows > 0, cols > 0 else { throw MacBoostError.invalidInput("empty matrix") }
         let cfg = try decodeConfig(paramsJSON)
         let b = try MacBooster(params: makeParams(cfg))
         let ref = reference.map { binned($0) }
+        let from = edgeRows.map { p in (0..<Int(nEdgeRows)).map { Int(p[$0]) } }
         let m: BinnedMatrix
         if dtype == 0 {
             m = try b.makeBinned(view: MatrixView(base: x.assumingMemoryBound(to: Float.self),
                                                   rows: Int(rows), cols: Int(cols),
                                                   rowMajor: rowMajor != 0),
-                                 mode: b.params.binMode, reference: ref)
+                                 mode: b.params.binMode, reference: ref, edgeRows: from)
         } else {
             m = try b.makeBinned(codes: x, signed: dtype == 2, rows: Int(rows), cols: Int(cols),
                                  rowMajor: rowMajor != 0, missingCode: cfg.missing_code,
-                                 reference: ref)
+                                 reference: ref, edgeRows: from)
         }
         return Unmanaged.passRetained(m).toOpaque()
     } catch {
         setError(err, "\(error)")
         return nil
     }
+}
+
+/// A dataset with no rows that carries a binning: `cols` rows of `numEdges`
+/// ascending upper edges (num_bins = numEdges + 2) and the config's
+/// categorical_features. Pass it as `reference` to bin data with these edges.
+@_cdecl("macboost_dataset_from_edges")
+public func macboost_dataset_from_edges(
+    _ paramsJSON: UnsafePointer<CChar>?, _ edges: UnsafePointer<Float>?, _ cols: Int64,
+    _ numEdges: Int64, _ err: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> UnsafeMutableRawPointer? {
+    do {
+        guard let edges, cols > 0, numEdges > 0 else { throw MacBoostError.invalidInput("empty edges") }
+        let b = try MacBooster(params: makeParams(try decodeConfig(paramsJSON)))
+        let m = try b.binning(edges: Array(UnsafeBufferPointer(start: edges, count: Int(cols * numEdges))),
+                              cols: Int(cols))
+        return Unmanaged.passRetained(m).toOpaque()
+    } catch {
+        setError(err, "\(error)")
+        return nil
+    }
+}
+
+/// The dataset's upper bin edges: cols rows of num_bins - 2 values.
+@_cdecl("macboost_dataset_edges")
+public func macboost_dataset_edges(_ h: UnsafeMutableRawPointer?, _ out: UnsafeMutablePointer<Float>?) {
+    guard let h, let out else { return }
+    let e = binned(h).edges
+    e.withUnsafeBufferPointer { out.update(from: $0.baseAddress!, count: e.count) }
+}
+
+/// How a fit's histograms read the dataset: 0 = 8-bit lanes, 1 = 4-bit lanes,
+/// 2 = mixed. `fourBit` (cols bytes) gets 1 for each column read at 4 bits.
+@_cdecl("macboost_dataset_lanes")
+public func macboost_dataset_lanes(_ h: UnsafeMutableRawPointer?,
+                                   _ fourBit: UnsafeMutablePointer<UInt8>?) -> Int32 {
+    guard let h else { return 0 }
+    let (lanes, four) = binned(h).histLanes
+    if let fourBit { for (f, v) in four.enumerated() { fourBit[f] = v ? 1 : 0 } }
+    return Int32(lanes.rawValue)
 }
 
 @_cdecl("macboost_dataset_free")

@@ -43,7 +43,7 @@ from .projection import Projection
 
 
 __all__ = ["MacBoostRegressor", "MacBoostClassifier", "MacBoostRanker", "MacBoostError", "Dataset",
-           "fit_many", "segment_scores", "SegmentScores",
+           "fit_many", "segment_scores", "SegmentScores", "segment_quantile_codes",
            "Projection"]
 __version__ = "1.6.3"
 
@@ -116,37 +116,68 @@ class Dataset:
     `missing_code` marks a missing value in integer input.
 
     bin_mode: "quantile" (default: XGBoost-style quantile edges, one bin per
-    value when a feature has few distinct values) or "levels" (one bin per
+    value when a feature has few distinct values), "levels" (one bin per
     distinct value for every numeric feature; an error if one has more than
-    max_bin - 1).
+    max_bin - 1) or "segment_quantile" (each value becomes its quantile level
+    within its own `segment`, max_bin - 1 levels: `segment_quantile_codes`.
+    Thresholds are then in level units, so predict on
+    `segment_quantile_codes(X_new, segment_new, levels=max_bin - 1)`).
 
     reference: another Dataset whose binning to reuse (validation / test sets:
-    `Dataset(Xv, yv, reference=train)`).
+    `Dataset(Xv, yv, reference=train)`). edges: the same from an array, another
+    Dataset's `.edges` (pass categorical_features again). `ds.edges` can be
+    saved and given back later, without the Dataset it came from.
+
+    edge_rows: rows (indices or a boolean mask) the bin edges are computed
+    from, e.g. the training period; every row is binned with those edges.
+    Without it the edges come from all rows (floats: a strided sample of up
+    to 200,000 of them).
+
+    `ds.info` reports how the Dataset is binned and whether a fit reads it on
+    the 4-bit histogram path.
 
     label / weight / group (query group sizes, ranking) / segment (one id per row;
     metric="corr" / "spearman" is then the mean over segments) travel with the rows.
     """
 
     def __init__(self, X, label=None, *, weight=None, group=None, segment=None,
-                 reference=None, max_bin=256, bin_mode="quantile",
+                 reference=None, edges=None, edge_rows=None, max_bin=256, bin_mode="quantile",
                  categorical_features=None, missing_code=None, feature_names=None):
         if not _core.native_available():
             raise MacBoostError("Dataset requires the native Metal core")
+        if sum(v is not None for v in (reference, edges, edge_rows)) > 1:
+            raise ValueError("give at most one of reference, edges and edge_rows")
         names = feature_names
         if names is None and hasattr(X, "columns"):
             names = [str(c) for c in X.columns]
         X = _interop.to_numpy(X)
-        if missing_code is None and reference is not None:
-            missing_code = reference._missing_code      # same codes, same meaning
+        if reference is not None:
+            bin_mode, max_bin = reference._bin_mode, reference._handle.max_bin
+            if missing_code is None:
+                missing_code = reference._missing_code      # same codes, same meaning
+        if str(bin_mode) == "segment_quantile":
+            if segment is None:
+                raise ValueError('bin_mode="segment_quantile" needs segment')
+            X = segment_quantile_codes(X, segment, levels=min(int(max_bin) - 1, 255))
+            missing_code = 255
         self._missing_code = missing_code
-        self._bin_mode = str(bin_mode) if reference is None else reference._bin_mode
-        cfg = {"num_bins": int(max_bin), "bin_mode": str(bin_mode)}
+        self._bin_mode = str(bin_mode)
+        cfg = {"num_bins": int(max_bin),
+               "bin_mode": "quantile" if self._bin_mode == "segment_quantile" else self._bin_mode}
         if categorical_features:
             cfg["categorical_features"] = [int(f) for f in categorical_features]
         if missing_code is not None:
             cfg["missing_code"] = int(missing_code)
-        self._handle = _core.dataset_create(
-            cfg, X, None if reference is None else reference._handle)
+        if edge_rows is not None:
+            edge_rows = np.asarray(_interop.to_numpy(edge_rows))
+            if edge_rows.dtype == bool:
+                if edge_rows.shape[0] != np.shape(X)[0]:
+                    raise ValueError("boolean edge_rows mask length differs from X")
+                edge_rows = np.flatnonzero(edge_rows)
+        ref = None if reference is None else reference._handle
+        if edges is not None:
+            ref = _core.dataset_from_edges(cfg, edges)
+        self._handle = _core.dataset_create(cfg, X, ref, edge_rows)
         self._set_meta(label, weight, group, segment, names)
 
     def _set_meta(self, label, weight, group, segment, names):
@@ -193,6 +224,38 @@ class Dataset:
         """How many of those bytes are the memory of the Dataset this one was built
         from (`hstack`, `add_columns`, a column `subset`), mapped again, not copied."""
         return self._handle.shared_nbytes
+
+    @property
+    def edges(self):
+        """Upper bin edges, (n_features, num_bins - 2) float32, in the input's units:
+        a value falls in the first bin whose edge is not below it, values above
+        every edge in the top bin. `Dataset(X, edges=ds.edges)` bins X the same way."""
+        return _core.dataset_edges(self._handle)
+
+    @property
+    def info(self):
+        """How this Dataset is binned and how a fit will read it (a new dict each time):
+
+        rows, cols, max_bin (asked for), num_bins (in use);
+        compacted: every column fitted in 16 bins, so num_bins is 16;
+        bins_per_column: values each column can tell apart (the missing bin not counted);
+        lanes: "4-bit" (histograms read 16 columns per 8-byte word: the fast path),
+          "mixed" (num_bins > 16: the columns with at most 15 bins are read at 4 bits,
+          the others at 8) or "8-bit";
+        columns_4bit, columns_8bit: how many columns are read each way;
+        nbytes, shared_nbytes: size of the binned matrix, and how much of it is the
+          memory of the Dataset it was built from (not a copy)."""
+        lanes, four = _core.dataset_lanes(self._handle)
+        e = self.edges
+        return {
+            "rows": self.num_row, "cols": self.num_col,
+            "max_bin": self._handle.max_bin, "num_bins": self.num_bins,
+            "compacted": self.num_bins < self._handle.max_bin and self.num_bins == 16,
+            "bins_per_column": (np.diff(e, axis=1) != 0).sum(axis=1) + 2,
+            "lanes": ("8-bit", "4-bit", "mixed")[lanes],
+            "columns_4bit": int(four.sum()), "columns_8bit": int((~four).sum()),
+            "nbytes": self.nbytes, "shared_nbytes": self.shared_nbytes,
+        }
 
     def subset(self, rows=None, cols=None):
         """These rows and columns (indices or boolean masks; None keeps all), binned
@@ -266,12 +329,49 @@ class Dataset:
         this Dataset's memory is shared, not copied, and stays usable on its own.
         categorical_features indexes the columns of X."""
         extra = Dataset(X, max_bin=self._handle.max_bin, bin_mode=self._bin_mode,
+                        segment=self.segment if self._bin_mode == "segment_quantile" else None,
                         categorical_features=categorical_features,
                         missing_code=self._missing_code, feature_names=feature_names)
         return Dataset.hstack([self, extra])
 
     def __repr__(self):
         return f"Dataset({self.num_row} x {self.num_col}, {self.num_bins} bins)"
+
+
+def segment_quantile_codes(X, segment, levels=5):
+    """Each value's quantile level within its own segment: uint8 codes 0 .. levels - 1
+    per column, 255 for NaN (pass `missing_code=255` with them).
+
+    Within a segment, a column's values are cut at the mass points 1/levels,
+    2/levels, ... of that segment alone (the rule the "quantile" bin mode uses, so
+    ties share a level), which puts every segment on the same scale whatever its
+    own level or spread: levels=5 gives per-segment quintiles. A model trained on the
+    codes predicts on codes made the same way from the new rows and their segments."""
+    X = np.asarray(_interop.to_numpy(X), dtype=np.float32)
+    segment = np.asarray(_interop.to_numpy(segment)).ravel()
+    if X.ndim != 2 or len(segment) != X.shape[0]:
+        raise ValueError("X must be 2-dimensional with one segment id per row")
+    levels = int(levels)
+    if not 2 <= levels <= 255:
+        raise ValueError("levels must be in 2...255")
+    out = np.empty(X.shape, dtype=np.uint8)
+    order = np.argsort(segment, kind="stable")
+    starts = np.flatnonzero(np.r_[True, segment[order][1:] != segment[order][:-1]])
+    steps = np.arange(1, levels)
+    for a, b in zip(starts, np.r_[starts[1:], len(order)]):
+        rows = order[a:b]
+        block = X[rows]
+        ranked = np.sort(block, axis=0)                               # NaN sorts last
+        count = (~np.isnan(block)).sum(axis=0)
+        codes = np.empty(block.shape, dtype=np.uint8)
+        for j in range(X.shape[1]):
+            m = int(count[j])
+            if m:
+                cuts = ranked[np.minimum(m - 1, steps * m // levels), j]
+                codes[:, j] = np.searchsorted(cuts, block[:, j], side="left")
+        codes[np.isnan(block)] = 255
+        out[rows] = codes
+    return out
 
 
 class SegmentScores:

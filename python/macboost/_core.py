@@ -116,6 +116,18 @@ def _configure(_lib):
             _lib.macboost_dataset_hstack.argtypes = [_vp, _vp, _c_char_pp]
             _lib.macboost_dataset_memory.restype = None
             _lib.macboost_dataset_memory.argtypes = [_vp, _i64_p]
+        if hasattr(_lib, "macboost_dataset_edges"):
+            _lib.macboost_dataset_create_rows.restype = _vp
+            _lib.macboost_dataset_create_rows.argtypes = [
+                ctypes.c_char_p, _vp, ctypes.c_int64, ctypes.c_int64, ctypes.c_int32, ctypes.c_int32,
+                _vp, ctypes.POINTER(ctypes.c_int64), ctypes.c_int64, _c_char_pp]
+            _lib.macboost_dataset_from_edges.restype = _vp
+            _lib.macboost_dataset_from_edges.argtypes = [ctypes.c_char_p, _f32_p, ctypes.c_int64,
+                                                         ctypes.c_int64, _c_char_pp]
+            _lib.macboost_dataset_edges.restype = None
+            _lib.macboost_dataset_edges.argtypes = [_vp, _f32_p]
+            _lib.macboost_dataset_lanes.restype = ctypes.c_int32
+            _lib.macboost_dataset_lanes.argtypes = [_vp, ctypes.POINTER(ctypes.c_uint8)]
         _lib.macboost_train_binned.restype = _vp
         _lib.macboost_train_binned.argtypes = [ctypes.c_char_p, _vp, _f32_p, _f32_p, _vp,
                                                _f32_p, ctypes.c_int64, _f32_p,
@@ -276,11 +288,17 @@ class _DSHandle:
 _DTYPES = {np.dtype(np.float32): 0, np.dtype(np.uint8): 1, np.dtype(np.int8): 2}
 
 
-def dataset_create(config: dict, X, reference: "_DSHandle | None" = None) -> _DSHandle:
+def _need(symbol: str, what: str):
+    if not hasattr(_lib, symbol):
+        raise MacBoostError(f"this native build has no support for {what}")
+
+
+def dataset_create(config: dict, X, reference: "_DSHandle | None" = None,
+                   edge_rows=None) -> _DSHandle:
     """Bin X once. float input -> float32; uint8 / int8 stay 8-bit codes (never
-    widened). Row-major input is read in place (zero-copy when page-aligned)."""
-    if not hasattr(_lib, "macboost_dataset_create"):
-        raise MacBoostError("this native build has no Dataset support")
+    widened). Row-major input is read in place (zero-copy when page-aligned).
+    edge_rows (index array): the edges come from these rows only."""
+    _need("macboost_dataset_create", "Datasets")
     a = np.asarray(X)
     if a.ndim != 2:
         raise ValueError(f"X must be 2-dimensional, got shape {a.shape}")
@@ -289,12 +307,50 @@ def dataset_create(config: dict, X, reference: "_DSHandle | None" = None) -> _DS
     a = np.ascontiguousarray(a)
     rows, cols = a.shape
     err = ctypes.c_char_p()
-    ptr = _lib.macboost_dataset_create(
-        json.dumps(config).encode(), a.ctypes.data_as(ctypes.c_void_p), rows, cols, 1,
-        _DTYPES[a.dtype], reference.ptr if reference is not None else None, ctypes.byref(err))
+    args = (json.dumps(config).encode(), a.ctypes.data_as(ctypes.c_void_p), rows, cols, 1,
+            _DTYPES[a.dtype], reference.ptr if reference is not None else None)
+    if edge_rows is None:
+        ptr = _lib.macboost_dataset_create(*args, ctypes.byref(err))
+    else:
+        _need("macboost_dataset_create_rows", "edge_rows")
+        idx = np.ascontiguousarray(np.asarray(edge_rows, dtype=np.int64).ravel())
+        ptr = _lib.macboost_dataset_create_rows(
+            *args, idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), len(idx), ctypes.byref(err))
     if not ptr:
         raise MacBoostError(_take_error(err))
     return _DSHandle(ptr)
+
+
+def dataset_from_edges(config: dict, edges) -> _DSHandle:
+    """A dataset with no rows that carries a binning (n_features rows of ascending
+    upper edges): the `reference` for binning data with these edges."""
+    _need("macboost_dataset_from_edges", "edges=")
+    e = np.ascontiguousarray(np.asarray(edges, dtype=np.float32))
+    if e.ndim != 2:
+        raise ValueError(f"edges must be 2-dimensional (n_features, num_bins - 2), got shape {e.shape}")
+    err = ctypes.c_char_p()
+    ptr = _lib.macboost_dataset_from_edges(
+        json.dumps(config).encode(), e.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        e.shape[0], e.shape[1], ctypes.byref(err))
+    if not ptr:
+        raise MacBoostError(_take_error(err))
+    return _DSHandle(ptr)
+
+
+def dataset_edges(ds: _DSHandle) -> np.ndarray:
+    """The upper bin edges, (n_features, num_bins - 2) float32."""
+    _need("macboost_dataset_edges", "Dataset.edges")
+    out = np.empty((ds.cols, ds.num_bins - 2), dtype=np.float32)
+    _lib.macboost_dataset_edges(ds.ptr, out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+    return out
+
+
+def dataset_lanes(ds: _DSHandle):
+    """(0 = 8-bit histogram lanes, 1 = 4-bit, 2 = mixed; per column: read at 4 bits)."""
+    _need("macboost_dataset_lanes", "Dataset.info")
+    four = np.zeros(ds.cols, dtype=np.uint8)
+    lanes = _lib.macboost_dataset_lanes(ds.ptr, four.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)))
+    return int(lanes), four.astype(bool)
 
 
 def dataset_take(ds: _DSHandle, rows=None, cols=None) -> _DSHandle:

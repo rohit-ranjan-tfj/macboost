@@ -15,8 +15,8 @@ model format and features, and adds:
   (integer-valued features): identical splits and leaf values for regression,
   logistic, multiclass, `reg_alpha`, `max_delta_step` and interaction constraints.
 - **Speed**: column sampling skips histogram work entirely (~4x faster at
-  `colsample_bytree=0.1`), and features with 16 or fewer distinct values use a 4-bit
-  histogram path automatically.
+  `colsample_bytree=0.1`), and features with at most 15 distinct values use a 4-bit
+  histogram path automatically, also when a few other columns need more bins.
 
 Everything in the [upstream README](https://github.com/alex-rowley/macboost#readme)
 (objectives, categoricals, monotone constraints, GOSS, SHAP, calibration, export to
@@ -52,6 +52,15 @@ Accuracy is unaffected.
   - `ds.add_columns(X_new)` and `Dataset.hstack([a, b])`: more columns. The first
     Dataset's memory is shared rather than copied, so a baseline and its variants fit in
     memory together.
+  - `ds.info`: bins per column, and whether fits read the Dataset on the 4-bit path
+    (`info["lanes"]` is `"4-bit"`, `"mixed"` or `"8-bit"`), so a pipeline can assert
+    that a column change did not slow every fit.
+  - `ds.edges` and `Dataset(X, edges=...)`: export the bin edges and bin other data
+    with them later. `Dataset(X, edge_rows=rows)` computes the edges from chosen rows
+    only (a training period) and bins every row with them.
+  - `bin_mode="segment_quantile"` with `segment=`, or
+    `macboost.segment_quantile_codes(X, segment, levels)`: each value becomes its
+    quantile level within its own segment (per-group quintiles and the like).
 - `fit(dataset, init_model=model)`: continue training on a Dataset, not only on raw `X`.
 - `metric="corr"` / `"spearman"`, optionally averaged over segments (`eval_segment=`), and
   `macboost.segment_scores(...)`.
@@ -74,6 +83,11 @@ builds interleaved fit by fit. XGBoost 3.4 `tree_method="hist"` on all CPU cores
 On dense continuous data the fork is within about 10% of upstream either way
 (thermal noise on a fanless laptop is of the same size; determinism costs a few
 percent). The large gains are with column sampling and low-cardinality features.
+
+Mixed bin counts: with 1M rows x 1,048 uint8 columns, 22 of them with 255 levels and the
+rest with 5, `colsample_bytree=0.1`, depth 5, a tree takes 16.4 ms (20.2 ms before the
+narrow columns kept their 4-bit lanes; 15.6 ms when all 1,048 columns are narrow). The
+trees are bit-identical to the 8-bit path.
 
 ## Install (from source)
 

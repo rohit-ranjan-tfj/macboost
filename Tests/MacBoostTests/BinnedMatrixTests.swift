@@ -129,4 +129,67 @@ final class BinnedMatrixTests: XCTestCase {
         }
         XCTAssertThrowsError(try fit(coarse, y, trees: 2, initModel: first))
     }
+
+    /// Narrow columns next to a few wide ones: histograms read the narrow
+    /// ones at 4 bits, and the trees are those of the 8-bit path.
+    func testNarrowColumnsBesideWideOnesKeepFourBitLanes() throws {
+        let few = 60, cols = 64
+        let X = makeData(few: few, continuous: cols - few, seed: 7)
+        let y = labels(X, cols: cols, seed: 8)
+        let m = try binned(X, cols: cols)
+        XCTAssertEqual(m.numBins, 256)
+        let (lanes, fourBit) = m.histLanes
+        XCTAssertEqual(lanes, .mixed)
+        XCTAssertEqual(fourBit, (0..<cols).map { $0 < few })
+        func fitBoth(_ fraction: Float) throws -> MacBooster {
+            var p = BoosterParams(); p.numTrees = 15; p.maxDepth = 5
+            p.featureFraction = fraction; p.seed = 3
+            let b = try MacBooster(params: p)
+            try b.fit(binned: m, labels: y)
+            return b
+        }
+        for fraction: Float in [1.0, 0.3] {
+            let mixed = try fitBoth(fraction)
+            setenv("MACBOOST_BIN4", "0", 1)
+            defer { unsetenv("MACBOOST_BIN4") }
+            XCTAssertEqual(m.histLanes.lanes, .wide)
+            assertSameTrees(mixed, try fitBoth(fraction), "8-bit lanes, feature fraction \(fraction)")
+        }
+        // All narrow: 16 bins, every column at 4 bits.
+        let narrow = try binned(Array(X[0..<(few * rows)]), cols: few)
+        XCTAssertEqual(narrow.numBins, 16)
+        XCTAssertEqual(narrow.histLanes.lanes, .packed)
+    }
+
+    /// Edges given back as an array, and edges computed from chosen rows.
+    func testEdgesRoundTripAndEdgeRows() throws {
+        let cols = 6
+        let X = makeData(few: 2, continuous: 4, seed: 9)
+        let tool = try MacBooster(params: BoosterParams())
+        let m = try binned(X, cols: cols)
+        let again = try binned(X, cols: cols, reference: tool.binning(edges: m.edges, cols: cols))
+        XCTAssertTrue(again.sharesBinning(with: m))
+        XCTAssertEqual(again.requestedBins, m.requestedBins)
+        XCTAssertThrowsError(try tool.binning(edges: m.edges.reversed(), cols: cols))
+
+        // Edges from the first half of the rows equal the edges of that half alone.
+        let half = rows / 2
+        var head = [Float]()
+        for f in 0..<cols { head += X[(f * rows)..<(f * rows + half)] }
+        let alone = try head.withUnsafeBufferPointer {
+            try tool.makeBinned(view: MatrixView(base: $0.baseAddress!, rows: half, cols: cols,
+                                                 rowMajor: false))
+        }
+        let chosen = try X.withUnsafeBufferPointer {
+            try tool.makeBinned(view: MatrixView(base: $0.baseAddress!, rows: rows, cols: cols,
+                                                 rowMajor: false), edgeRows: Array(0..<half))
+        }
+        XCTAssertEqual(chosen.rows, rows)
+        XCTAssertEqual(chosen.edges, alone.edges)
+        XCTAssertNotEqual(chosen.edges, m.edges)
+        XCTAssertThrowsError(try X.withUnsafeBufferPointer {
+            try tool.makeBinned(view: MatrixView(base: $0.baseAddress!, rows: rows, cols: cols,
+                                                 rowMajor: false), edgeRows: [rows])
+        })
+    }
 }

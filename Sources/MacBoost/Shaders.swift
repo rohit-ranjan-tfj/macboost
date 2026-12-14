@@ -59,6 +59,7 @@ inline ulong bin_index(uint f, uint i, uint numSamples) {
 struct BinParams {
     uint numSamples; uint numFeatures; uint numBins;
     uint rowStride; uint colStride;
+    uint useRows;        // check_exact_bins: read rows through a row list
 };
 
 // One thread per (sample, feature). Numeric features binary-search the
@@ -161,11 +162,13 @@ kernel void check_exact_bins(
     device const float *edges     [[buffer(1)]],
     device const float *tops      [[buffer(2)]],
     device uchar       *inexact   [[buffer(3)]],
-    constant BinParams &p         [[buffer(4)]],
+    device const uint  *rowList   [[buffer(4)]],   // p.useRows: the rows to check
+    constant BinParams &p         [[buffer(5)]],
     uint2 gid [[thread_position_in_grid]])
 {
     uint i = gid.x, f = gid.y;
     if (i >= p.numSamples || f >= p.numFeatures) return;
+    if (p.useRows) i = rowList[i];
     float top = tops[f];
     if (isnan(top)) return;
     float v = X[(ulong)i * p.rowStride + (ulong)f * p.colStride];
@@ -561,17 +564,24 @@ kernel void iota(
 struct HistParams {
     uint numSamples; uint numFeatures; uint numBins;
     uint numNodes; uint samplesPerGroup;
+    uint wideStart;      // mixed lanes: tiles from this index on hold 8-bit features
 };
 
 // One threadgroup per (sample-block, feature-tile, node). Reads each
 // sample's order index, packed gradient and 4-feature bin word ONCE, then
 // accumulates 4 feature histograms in threadgroup memory with native
 // integer atomics. Flush dequantises into the float device histograms.
-// BIN4 (fork): every bin index fits in 4 bits (numBins <= 16), and the
+// MODE 1 (fork): every bin index fits in 4 bits (numBins <= 16), and the
 // histogram reads a packed copy, 16 features per 8-byte row word, tile
 // entries `tile | laneMask << 16`. The threadgroup table shrinks from
 // 8 x 256 to 16 x 16 entries.
-template <bool PRECISE, bool BIN4>
+// MODE 2 (fork): numBins > 16 with both kinds in one packed copy. Tiles
+// below p.wideStart hold 16 narrow features, 4 bits each; the rest hold 8
+// features, 8 bits each. A narrow feature uses bins 0..13 plus the top data
+// bin and the missing bin, packed as 14 and 15 (compact_bins_mixed), and
+// written back to numBins - 2 and numBins - 1 here. Its other bins are never
+// written and stay zero, which is what the 8-bit path writes there.
+template <bool PRECISE, uint MODE>
 inline void build_hist_impl(
     device const uchar  *binsRaw, device const uint *ghq, device const uint *order,
     device const uint   *nodeStart, device const uint *nodeCount, device float *hist,
@@ -584,11 +594,14 @@ inline void build_hist_impl(
     // builds, and lanes (features) outside laneMask are skipped entirely.
     uint node = tg.z;
     uint tileEntry = tileList[tg.y];
-    constexpr uint LANES = BIN4 ? 16u : TILE_F;
-    constexpr uint LBITS = BIN4 ? 4u : 8u;            // bins per lane = 1 << LBITS
-    constexpr uint TABLE = LANES << LBITS;
-    uint tile = BIN4 ? (tileEntry & 0xFFFFu) : (tileEntry & 0xFFFFFFu);
-    uint laneMask = BIN4 ? (tileEntry >> 16) : (tileEntry >> 24);
+    constexpr uint STRIDE = MODE == 0u ? TILE_F : 16u;   // featMap entries per tile
+    uint tile = MODE == 0u ? (tileEntry & 0xFFFFFFu) : (tileEntry & 0xFFFFu);
+    uint laneMask = MODE == 0u ? (tileEntry >> 24) : (tileEntry >> 16);
+    // Uniform per threadgroup; a compile-time constant in modes 0 and 1.
+    const bool BIN4 = MODE == 1u || (MODE == 2u && tile < p.wideStart);
+    const uint LANES = BIN4 ? 16u : TILE_F;
+    const uint LBITS = BIN4 ? 4u : 8u;                // bins per lane = 1 << LBITS
+    const uint TABLE = LANES << LBITS;
     uint slot = nodeSlot[node];
     uint count = nodeCount[node];
     uint blockStart = tg.x * p.samplesPerGroup;
@@ -652,8 +665,9 @@ inline void build_hist_impl(
     bool single = count <= p.samplesPerGroup;
     for (uint idx = tid; idx < TABLE; idx += TG_SIZE) {
         uint lane = idx >> LBITS, b = idx & ((1u << LBITS) - 1u);
+        if (MODE == 2u && BIN4 && b >= 14u) b += p.numBins - 16u;   // top and missing bins
         if (b >= p.numBins || !((laneMask >> lane) & 1u)) continue;
-        uint f = featMap[tile * LANES + lane];
+        uint f = featMap[tile * STRIDE + lane];
         if (f >= p.numFeatures) continue;
         int  gsum = atomic_load_explicit(&lg[idx], memory_order_relaxed);
         uint hc   = atomic_load_explicit(&lhc[idx], memory_order_relaxed);
@@ -698,7 +712,7 @@ kernel void build_histograms(BUILD_HIST_ARGS)
 {
     threadgroup atomic_int  lg[TILE_F * 256];
     threadgroup atomic_uint lhc[TILE_F * 256];
-    build_hist_impl<false, false>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH, nodeSlot,
+    build_hist_impl<false, 0u>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH, nodeSlot,
                            acc, tileList, featMap, p, tg, tid, lg, lhc, lhc);
 }
 
@@ -707,7 +721,7 @@ kernel void build_histograms_precise(BUILD_HIST_ARGS)
     threadgroup atomic_int  lg[TILE_F * 256];
     threadgroup atomic_uint lh[TILE_F * 256];
     threadgroup atomic_uint lc[TILE_F * 256];
-    build_hist_impl<true, false>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH, nodeSlot,
+    build_hist_impl<true, 0u>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH, nodeSlot,
                           acc, tileList, featMap, p, tg, tid, lg, lh, lc);
 }
 
@@ -715,7 +729,7 @@ kernel void build_histograms4(BUILD_HIST_ARGS)
 {
     threadgroup atomic_int  lg[256];
     threadgroup atomic_uint lhc[256];
-    build_hist_impl<false, true>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH, nodeSlot,
+    build_hist_impl<false, 1u>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH, nodeSlot,
                                  acc, tileList, featMap, p, tg, tid, lg, lhc, lhc);
 }
 
@@ -724,11 +738,28 @@ kernel void build_histograms4_precise(BUILD_HIST_ARGS)
     threadgroup atomic_int  lg[256];
     threadgroup atomic_uint lh[256];
     threadgroup atomic_uint lc[256];
-    build_hist_impl<true, true>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH, nodeSlot,
+    build_hist_impl<true, 1u>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH, nodeSlot,
                                 acc, tileList, featMap, p, tg, tid, lg, lh, lc);
 }
 
-struct CompactParams { uint numSamples; uint numFeatures; };
+kernel void build_histograms_mixed(BUILD_HIST_ARGS)
+{
+    threadgroup atomic_int  lg[TILE_F * 256];
+    threadgroup atomic_uint lhc[TILE_F * 256];
+    build_hist_impl<false, 2u>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH, nodeSlot,
+                               acc, tileList, featMap, p, tg, tid, lg, lhc, lhc);
+}
+
+kernel void build_histograms_mixed_precise(BUILD_HIST_ARGS)
+{
+    threadgroup atomic_int  lg[TILE_F * 256];
+    threadgroup atomic_uint lh[TILE_F * 256];
+    threadgroup atomic_uint lc[TILE_F * 256];
+    build_hist_impl<true, 2u>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH, nodeSlot,
+                              acc, tileList, featMap, p, tg, tid, lg, lh, lc);
+}
+
+struct CompactParams { uint numSamples; uint numFeatures; uint numBins; uint wideStart; };
 
 // Column sampling: copy this tree's selected features into a dense tiled
 // matrix (same layout as the binned input), so build_histograms reads
@@ -775,6 +806,42 @@ kernel void compact_bins4(
     dst[(ulong)ct * p.numSamples + i] = uint2(w[0], w[1]);
 }
 
+// Mixed lanes (fork): tiles below p.wideStart pack 16 narrow features at 4
+// bits (bins 0..13 as they are, the top data bin as 14, the missing bin as
+// 15), the rest 8 features at 8 bits. featMap holds 16 entries per tile.
+kernel void compact_bins_mixed(
+    device const uchar *src     [[buffer(0)]],
+    device uint2       *dst     [[buffer(1)]],
+    device const uint  *featMap [[buffer(2)]],
+    constant CompactParams &p   [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint i = gid.x, ct = gid.y;
+    if (i >= p.numSamples) return;
+    uint w[2] = {0u, 0u};
+    if (ct < p.wideStart) {
+        for (uint lane = 0; lane < 16u; ++lane) {
+            uint f = featMap[ct * 16u + lane];
+            uint b = f < p.numFeatures ? uint(src[bin_index(f, i, p.numSamples)]) : 0u;
+            if (b >= 14u) b = b + 16u - p.numBins;
+            w[lane >> 3] |= (b & 0xFu) << (4u * (lane & 7u));
+        }
+    } else {
+        for (uint lane = 0; lane < TILE_F; ++lane) {
+            uint f = featMap[ct * 16u + lane];
+            uint b = f < p.numFeatures ? uint(src[bin_index(f, i, p.numSamples)]) : 0u;
+            w[lane >> 2] |= b << (8u * (lane & 3u));
+        }
+    }
+    dst[(ulong)ct * p.numSamples + i] = uint2(w[0], w[1]);
+}
+
+// A build mask value with bit 1 set marks a narrow feature of a mixed-lane
+// fit: only bins 0..13, numBins - 2 and numBins - 1 ever hold anything.
+inline bool narrow_empty_bin(uchar mask, uint b, uint numBins) {
+    return (mask & 2) != 0 && b >= 14u && b + 2u < numBins;
+}
+
 struct FinParams { uint numFeatures; uint numBins; uint numNodes; uint samplesPerGroup;
                    uint precise; };
 
@@ -794,7 +861,8 @@ kernel void finalize_histograms(
 {
     uint j = gid.x, node = gid.y;              // j = feature * numBins + bin
     if (j >= p.numFeatures * p.numBins || node >= p.numNodes) return;
-    if (buildMask[j / p.numBins] == 0) return;
+    uchar built = buildMask[j / p.numBins];
+    if (built == 0 || narrow_empty_bin(built, j % p.numBins, p.numBins)) return;
     if (nodeCount[node] <= p.samplesPerGroup) return;   // single-group or dead node
     device uint *a = acc + ((ulong)node * p.numFeatures * p.numBins + j) * ACC_WORDS;
     uint w0 = a[0], w1 = a[1], w2 = a[2], w3 = a[3], cnt = a[4];
@@ -828,7 +896,9 @@ kernel void subtract_histograms(
 {
     uint j = gid.x;
     if (j >= p.sliceLen || gid.y >= numDerive[0]) return;
-    if (buildMask[j / p.featStride] == 0) return;
+    uchar built = buildMask[j / p.featStride];
+    if (built == 0
+        || narrow_empty_bin(built, (j % p.featStride) / HIST_CH, p.featStride / HIST_CH)) return;
     uint d = map[gid.y * 3], par = map[gid.y * 3 + 1], sib = map[gid.y * 3 + 2];
     cur[(ulong)d * p.sliceLen + j] =
         prev[(ulong)par * p.sliceLen + j] - cur[(ulong)sib * p.sliceLen + j];
@@ -949,18 +1019,23 @@ inline SplitResult split_none() {
 // Numeric split search over one (node, feature) histogram slice: prefix
 // scan over data bins, trying the missing bin on each side. `cst` is the
 // monotone constraint (-1/0/+1). gl/hl are the ACTUAL left-child totals.
-inline SplitResult scan_numeric_split(device const float *h, uint numBins,
+// `scanBins` is the number of bins below the top data bin that can hold
+// rows: numBins - 2, or 14 for a narrow feature of a mixed-lane fit. The
+// bins skipped hold exact zeros, and the candidates skipped repeat the last
+// one kept (which wins ties), so the result is the same.
+inline SplitResult scan_numeric_split(device const float *h, uint numBins, uint scanBins,
                                       float lambda, float minChildHess, int cst,
                                       float alpha, float maxDelta)
 {
     uint dataBins = numBins - 1;
     float G = 0.0f, H = 0.0f;
-    for (uint b = 0; b < numBins; ++b) { G += h[b*HIST_CH]; H += h[b*HIST_CH+1]; }
+    for (uint b = 0; b < scanBins; ++b) { G += h[b*HIST_CH]; H += h[b*HIST_CH+1]; }
+    for (uint b = numBins - 2; b < numBins; ++b) { G += h[b*HIST_CH]; H += h[b*HIST_CH+1]; }
     float parentScore = calc_score(G, H, lambda, alpha, maxDelta);
     SplitResult best = split_none();
     float Gm = h[dataBins*HIST_CH], Hm = h[dataBins*HIST_CH+1];
     float gl = 0.0f, hl = 0.0f;
-    for (uint b = 0; b + 1 < dataBins; ++b) {
+    for (uint b = 0; b < scanBins; ++b) {
         gl += h[b*HIST_CH]; hl += h[b*HIST_CH+1];
         {   // missing goes right
             float rg = G - gl, rh = H - hl;
@@ -1050,6 +1125,7 @@ kernel void find_splits(
     uint f = gid.x, node = gid.y;
     if (f >= p.numFeatures || node >= p.numNodes) return;
     if (featFlags[f] == 1) return;            // find_splits_cat owns these
+    uint scanBins = featFlags[f] == 2 ? min(14u, p.numBins - 2u) : p.numBins - 2u;   // 2 = narrow
     // Liveness guard: dead nodes' histogram slices are never zeroed nor
     // written, so never read them. stats.z (sample count) is written by
     // decide_splits for both children of every real split; the root is
@@ -1064,7 +1140,7 @@ kernel void find_splits(
     device const float *h =
         hist + (((ulong)nodeSlot[node] * p.numFeatures + f) * p.numBins) * HIST_CH;
     results[node * p.numFeatures + f] =
-        scan_numeric_split(h, p.numBins, p.lambda, p.minChildHess, int(monotone[f]),
+        scan_numeric_split(h, p.numBins, scanBins, p.lambda, p.minChildHess, int(monotone[f]),
                            p.alpha, p.maxDelta);
 }
 
@@ -1482,7 +1558,8 @@ kernel void subtract_slot(
     uint j [[thread_position_in_grid]])
 {
     if (!spec->active || j >= p.sliceLen) return;
-    if (buildMask[j / (p.numBins * HIST_CH)] == 0) return;
+    uchar built = buildMask[j / (p.numBins * HIST_CH)];
+    if (built == 0 || narrow_empty_bin(built, (j / HIST_CH) % p.numBins, p.numBins)) return;
     hist[(ulong)spec->parentSlot * p.sliceLen + j] -=
         hist[(ulong)spec->childSlot * p.sliceLen + j];
 }

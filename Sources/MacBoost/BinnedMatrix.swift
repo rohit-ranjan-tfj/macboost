@@ -43,9 +43,30 @@ public final class BinnedMatrix {
             && other.edges == edges
     }
 
+    /// The lanes a fit's histograms read these bins in, and the features
+    /// read at 4 bits.
+    public var histLanes: (lanes: HistLanes, fourBit: [Bool]) {
+        MacBooster.histLanes(edges: edges, cols: cols, numBins: numBins, categorical: categorical)
+    }
+
     var gpuBinned: MacBooster.GPUBinned {
         MacBooster.GPUBinned(bins: bins, edges: edges, categorical: categorical, numBins: numBins)
     }
+}
+
+/// How a fit's histograms read the binned matrix. When bin indices fit in 4
+/// bits they read a packed copy with 16 features per 8-byte row word instead
+/// of 8 (half the gathered bytes, 16 x 16 threadgroup tables instead of
+/// 8 x 256); the trees are the same either way.
+public enum HistLanes: Int {
+    /// The 8-bit tiled matrix as it is.
+    case wide = 0
+    /// Every bin index fits in 4 bits (at most 16 bins).
+    case packed = 1
+    /// More than 16 bins, but most features are narrow (at most 14 distinct
+    /// edges, `Binner.narrowLevels`): those are packed at 4 bits and the
+    /// others at 8, in one copy.
+    case mixed = 2
 }
 
 /// How float input is cut into bins.
@@ -59,12 +80,56 @@ public enum BinMode: String {
 }
 
 extension MacBooster {
+    /// The lanes for these bins (MACBOOST_BIN4=0 forces `wide`), and which
+    /// features are read at 4 bits.
+    static func histLanes(edges: [Float], cols: Int, numBins: Int,
+                          categorical: Set<Int>) -> (lanes: HistLanes, fourBit: [Bool]) {
+        let none = [Bool](repeating: false, count: cols)
+        guard ProcessInfo.processInfo.environment["MACBOOST_BIN4"] != "0" else { return (.wide, none) }
+        if numBins <= 16 { return (.packed, [Bool](repeating: true, count: cols)) }
+        var narrow = none
+        for f in 0..<cols where !categorical.contains(f) {
+            narrow[f] = Binner.narrowLevels(edges, feature: f, numEdges: numBins - 2) != nil
+        }
+        // Worth a packed copy when it has at most 3/4 of the matrix's tiles.
+        let n = narrow.reduce(0) { $0 + ($1 ? 1 : 0) }
+        let packedTiles = (n + 15) / 16 + (cols - n + 7) / 8
+        return n > 0 && packedTiles * 4 <= ((cols + 7) / 8) * 3 ? (.mixed, narrow) : (.wide, none)
+    }
+
+    /// A matrix with no rows that carries a binning (the booster's
+    /// categorical features, `edges` as `cols` rows of ascending upper
+    /// edges): pass it as `reference` to bin data with these edges.
+    public func binning(edges: [Float], cols: Int) throws -> BinnedMatrix {
+        guard cols > 0, edges.count % cols == 0 else {
+            throw MacBoostError.invalidInput("edges must hold the same number of values per feature")
+        }
+        let numEdges = edges.count / cols
+        guard numEdges >= 2 && numEdges <= 254 else {
+            throw MacBoostError.invalidInput("edges must have 2...254 values per feature, got \(numEdges)")
+        }
+        for f in 0..<cols {
+            for k in 0..<numEdges {
+                let v = edges[f * numEdges + k]
+                guard v.isFinite && (k == 0 || v >= edges[f * numEdges + k - 1]) else {
+                    throw MacBoostError.invalidInput("edges of feature \(f) must be finite and ascending")
+                }
+            }
+        }
+        return BinnedMatrix(rows: 0, cols: cols, numBins: numEdges + 2,
+                            requestedBins: max(params.numBins, numEdges + 2),
+                            categorical: params.categoricalFeatures, edges: edges,
+                            bins: engine.makeBuffer(length: 16), featureNames: nil)
+    }
+
     /// Edges for raw float input (shared by fit and makeBinned): quantile
     /// edges with the exact-bin check, or levels; then the automatic 16-bin
-    /// compaction. Returns the edges and the bin count chosen.
+    /// compaction. Returns the edges and the bin count chosen. `rowList`:
+    /// the edges come from these rows only.
     func computeRawEdges(view X: MatrixView, xBuf: MTLBuffer, numBins: Int,
-                  categorical: Set<Int>, mode: BinMode) throws -> ([Float], Int) {
-        let rows = X.rows, cols = X.cols
+                  categorical: Set<Int>, mode: BinMode,
+                  rowList: [UInt32]? = nil) throws -> ([Float], Int) {
+        let rows = rowList?.count ?? X.rows, cols = X.cols
         var nBins = numBins
         var e: [Float]
         if mode == .levels {
@@ -81,14 +146,17 @@ extension MacBooster {
                         } else {
                             tb[f] = Binner.featureEdges(view: X, f: f, numBins: nBins,
                                                         step: max(1, rows / 200_000),
-                                                        out: eb + f * numEdges, fullPass: true)
+                                                        out: eb + f * numEdges, fullPass: true,
+                                                        rowList: rowList)
                         }
                     }
                 }
             }
             for f in 0..<cols where tops[f].isNaN && !categorical.contains(f) {
                 var anyValue = false
-                for i in 0..<rows where !X.value(i, f).isNaN { anyValue = true; break }
+                for i in 0..<rows where !X.value(rowList.map { Int($0[i]) } ?? i, f).isNaN {
+                    anyValue = true; break
+                }
                 if anyValue {
                     throw MacBoostError.invalidInput(
                         "bin_mode=\"levels\": feature \(f) has more than \(nBins - 1) distinct " +
@@ -97,7 +165,8 @@ extension MacBooster {
             }
         } else {
             var tops: [Float]
-            (e, tops) = Binner.computeEdgesChecked(view: X, numBins: nBins, categorical: categorical)
+            (e, tops) = Binner.computeEdgesChecked(view: X, numBins: nBins, categorical: categorical,
+                                                   rowList: rowList)
             // Exact bins chosen from a subsample: one GPU pass checks every row
             // falls on a sampled value; features that miss one get a full pass.
             if tops.contains(where: { !$0.isNaN }) {
@@ -105,11 +174,13 @@ extension MacBooster {
                 memset(flags.contents(), 0, cols)
                 let cb = engine.queue.makeCommandBuffer()!
                 engine.dispatch(cb, "check_exact_bins",
-                                buffers: [xBuf, engine.makeBuffer(e), engine.makeBuffer(tops), flags],
+                                buffers: [xBuf, engine.makeBuffer(e), engine.makeBuffer(tops), flags,
+                                          engine.makeBuffer(rowList ?? [0])],
                                 params: BinParams(numSamples: UInt32(rows), numFeatures: UInt32(cols),
                                                   numBins: UInt32(nBins),
                                                   rowStride: UInt32(X.rowStride),
-                                                  colStride: UInt32(X.colStride)),
+                                                  colStride: UInt32(X.colStride),
+                                                  useRows: rowList == nil ? 0 : 1),
                                 grid: MTLSize(width: rows, height: cols, depth: 1),
                                 threadgroup: MTLSize(width: 256, height: 1, depth: 1))
                 cb.commit()
@@ -120,24 +191,39 @@ extension MacBooster {
                 e.withUnsafeMutableBufferPointer { ep in
                     for f in 0..<cols where fl[f] != 0 {
                         Binner.featureEdges(view: X, f: f, numBins: nBins, step: step,
-                                            out: ep.baseAddress! + f * numEdges, fullPass: true)
+                                            out: ep.baseAddress! + f * numEdges, fullPass: true,
+                                            rowList: rowList)
                     }
                 }
             }
         }
-        if categorical.isEmpty && nBins > 16
-            && ProcessInfo.processInfo.environment["MACBOOST_BIN_AUTO"] != "0",
-           let c = Binner.compactLowCardinality(e, cols: cols, numBins: nBins, targetBins: 16) {
-            e = c
-            nBins = 16
+        if nBins > 16 && ProcessInfo.processInfo.environment["MACBOOST_BIN_AUTO"] != "0" {
+            if categorical.isEmpty,
+               let c = Binner.compactLowCardinality(e, cols: cols, numBins: nBins, targetBins: 16) {
+                e = c
+                nBins = 16
+            } else {
+                Binner.compactNarrowFeatures(&e, cols: cols, numBins: nBins, categorical: categorical)
+            }
         }
         return (e, nBins)
     }
 
+    /// Rows the edges are computed from, checked against the matrix.
+    func edgeRowList(_ edgeRows: [Int]?, rows: Int) throws -> [UInt32]? {
+        guard let edgeRows else { return nil }
+        guard !edgeRows.isEmpty, edgeRows.allSatisfy({ $0 >= 0 && $0 < rows }) else {
+            throw MacBoostError.invalidInput("edge rows must be non-empty and within 0..<\(rows)")
+        }
+        return edgeRows.map { UInt32($0) }
+    }
+
     /// Bin a float matrix once (the booster's numBins and categorical
-    /// features; or `reference`'s binning).
+    /// features; or `reference`'s binning). `edgeRows`: compute the edges
+    /// from these rows only; every row is binned with them.
     public func makeBinned(view X: MatrixView, mode: BinMode = .quantile,
-                           reference: BinnedMatrix? = nil) throws -> BinnedMatrix {
+                           reference: BinnedMatrix? = nil,
+                           edgeRows: [Int]? = nil) throws -> BinnedMatrix {
         let rows = X.rows, cols = X.cols
         guard rows > 0 && cols > 0 else { throw MacBoostError.invalidInput("empty matrix") }
         if let r = reference, r.cols != cols {
@@ -148,7 +234,8 @@ extension MacBooster {
         let xBuf = engine.borrowOrCopy(X.base, length: rows * cols * 4)
         let (edges, nBins) = try reference.map { ($0.edges, $0.numBins) }
             ?? computeRawEdges(view: X, xBuf: xBuf, numBins: params.numBins,
-                        categorical: categorical, mode: mode)
+                        categorical: categorical, mode: mode,
+                        rowList: edgeRowList(edgeRows, rows: rows))
         var featFlags = [UInt8](repeating: 0, count: cols)
         for f in categorical { featFlags[f] = 1 }
         let numTiles = (cols + 7) / 8
@@ -174,10 +261,12 @@ extension MacBooster {
     /// most numBins - 1 distinct codes get one bin per code; more distinct
     /// codes get quantile edges from the exact counts. `missingCode` (if
     /// given) marks a missing value. Thresholds are in code units, so the
-    /// model predicts on the same codes as floats.
+    /// model predicts on the same codes as floats. `edgeRows`: count only
+    /// these rows for the edges; every row is binned with them.
     public func makeBinned(codes: UnsafeRawPointer, signed: Bool, rows: Int, cols: Int,
                            rowMajor: Bool, missingCode: Int? = nil,
-                           reference: BinnedMatrix? = nil) throws -> BinnedMatrix {
+                           reference: BinnedMatrix? = nil,
+                           edgeRows: [Int]? = nil) throws -> BinnedMatrix {
         guard rows > 0 && cols > 0 else { throw MacBoostError.invalidInput("empty matrix") }
         if let r = reference, r.cols != cols {
             throw MacBoostError.invalidInput("reference has \(r.cols) features, X has \(cols)")
@@ -196,16 +285,18 @@ extension MacBooster {
             edges = r.edges; nBins = r.numBins
         } else {
             // Exact per-feature code counts, in parallel over row chunks.
-            let chunks = max(1, min(64, rows / 65_536))
+            let rowList = try edgeRowList(edgeRows, rows: rows)
+            let counted = rowList?.count ?? rows
+            let chunks = max(1, min(64, counted / 65_536))
             var partial = [[UInt32]](repeating: [], count: chunks)
             partial.withUnsafeMutableBufferPointer { pp in
                 let pb = pp.baseAddress!
                 DispatchQueue.concurrentPerform(iterations: chunks) { c in
                     var cnt = [UInt32](repeating: 0, count: cols * 256)
-                    let r0 = rows * c / chunks, r1 = rows * (c + 1) / chunks
+                    let r0 = counted * c / chunks, r1 = counted * (c + 1) / chunks
                     cnt.withUnsafeMutableBufferPointer { cp in
-                        for i in r0..<r1 {
-                            let row = p + i * rowStride
+                        for j in r0..<r1 {
+                            let row = p + (rowList.map { Int($0[j]) } ?? j) * rowStride
                             for f in 0..<cols { cp[f * 256 + Int(row[f * colStride])] &+= 1 }
                         }
                     }
@@ -246,11 +337,15 @@ extension MacBooster {
                     }
                 }
             }
-            if categorical.isEmpty && nBins > 16
-                && ProcessInfo.processInfo.environment["MACBOOST_BIN_AUTO"] != "0",
-               let c = Binner.compactLowCardinality(edges, cols: cols, numBins: nBins, targetBins: 16) {
-                edges = c
-                nBins = 16
+            if nBins > 16 && ProcessInfo.processInfo.environment["MACBOOST_BIN_AUTO"] != "0" {
+                if categorical.isEmpty,
+                   let c = Binner.compactLowCardinality(edges, cols: cols, numBins: nBins, targetBins: 16) {
+                    edges = c
+                    nBins = 16
+                } else {
+                    Binner.compactNarrowFeatures(&edges, cols: cols, numBins: nBins,
+                                                 categorical: categorical)
+                }
             }
         }
         // Code -> bin lookup per feature, the same search bin_data does.
