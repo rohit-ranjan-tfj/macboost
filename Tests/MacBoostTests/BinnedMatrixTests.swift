@@ -50,6 +50,7 @@ final class BinnedMatrixTests: XCTestCase {
             XCTAssertEqual(s.feature, t.feature, what)
             XCTAssertEqual(s.threshold, t.threshold, what)
             XCTAssertEqual(s.leaf, t.leaf, what)
+            XCTAssertEqual(s.gain, t.gain, what)
         }
     }
 
@@ -141,19 +142,23 @@ final class BinnedMatrixTests: XCTestCase {
         let (lanes, fourBit) = m.histLanes
         XCTAssertEqual(lanes, .mixed)
         XCTAssertEqual(fourBit, (0..<cols).map { $0 < few })
-        func fitBoth(_ fraction: Float) throws -> MacBooster {
-            var p = BoosterParams(); p.numTrees = 15; p.maxDepth = 5
+        func fitBoth(_ fraction: Float, _ leaves: Int?) throws -> MacBooster {
+            var p = BoosterParams(); p.numTrees = 15; p.maxDepth = leaves == nil ? 5 : 8
+            p.numLeaves = leaves
             p.featureFraction = fraction; p.seed = 3
             let b = try MacBooster(params: p)
             try b.fit(binned: m, labels: y)
             return b
         }
-        for fraction: Float in [1.0, 0.3] {
-            let mixed = try fitBoth(fraction)
+        // Depth-wise with and without column sampling, and leaf-wise: the same splits,
+        // leaves and gains as the 8-bit path, whose split search is one thread per feature.
+        for (fraction, leaves): (Float, Int?) in [(1.0, nil), (0.3, nil), (0.6, 20)] {
+            let mixed = try fitBoth(fraction, leaves)
             setenv("MACBOOST_BIN4", "0", 1)
             defer { unsetenv("MACBOOST_BIN4") }
             XCTAssertEqual(m.histLanes.lanes, .wide)
-            assertSameTrees(mixed, try fitBoth(fraction), "8-bit lanes, feature fraction \(fraction)")
+            assertSameTrees(mixed, try fitBoth(fraction, leaves),
+                            "8-bit lanes, feature fraction \(fraction), leaves \(String(describing: leaves))")
         }
         // All narrow: 16 bins, every column at 4 bits.
         let narrow = try binned(Array(X[0..<(few * rows)]), cols: few)

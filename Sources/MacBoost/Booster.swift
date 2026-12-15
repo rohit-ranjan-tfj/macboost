@@ -269,12 +269,12 @@ private struct HistParams {
 }
 private struct FinParams {
     var numFeatures: UInt32; var numBins: UInt32; var numNodes: UInt32; var samplesPerGroup: UInt32
-    var precise: UInt32
+    var precise: UInt32; var numLive: UInt32
 }
 private struct CompactParams {
     var numSamples: UInt32; var numFeatures: UInt32; var numBins: UInt32; var wideStart: UInt32
 }
-private struct SubParams { var sliceLen: UInt32; var featStride: UInt32 }
+private struct SubParams { var sliceLen: UInt32; var featStride: UInt32; var numLive: UInt32 }
 private struct InitParams { var rows: UInt32; var samplesPerGroup: UInt32; var numTiles: UInt32 }
 private struct DecideParams {
     var levelStart: UInt32; var numLevel: UInt32; var numFeatures: UInt32; var numBins: UInt32
@@ -293,6 +293,7 @@ private struct LWParamsHost {
     var lambda: Float; var learningRate: Float; var minSplitGain: Float; var catSmooth: Float
     var minDataPerGroup: Float; var numCat: UInt32 = 0
     var alpha: Float; var maxDelta: Float
+    var numLive: UInt32 = 0
 }
 
 private struct LWSpecHost {
@@ -311,6 +312,7 @@ private struct SplitParams {
     var colLevels: UInt32 = 0; var treeSeed: UInt32 = 0; var byNode: Float = 1
     var nodeFromSpec: UInt32 = 0
     var icActive: UInt32 = 0
+    var ordered: UInt32 = 0
 }
 private struct SplitResult {
     var gain: Float; var bin: UInt32; var gl: Float; var hl: Float; var flags: UInt32
@@ -909,10 +911,26 @@ public final class MacBooster {
                                                                    : "build_histograms_mixed")
                 + (precise ? "_precise" : "")
         }
-        if lanes == .mixed {   // find_splits skips the bins a narrow feature never uses
+        // Mixed lanes: a narrow feature uses 16 of its numBins histogram bins, so the
+        // kernels that visit every bin of a slice (finalize, the two subtractions)
+        // visit the `numLive` listed ones instead. Split search skips them too
+        // (feature flag 2) and takes the narrow features first (see find_splits).
+        var numLive = 0
+        var liveBinsBuf = engine.makeBuffer(length: 4), scanOrderBuf = liveBinsBuf   // unread without mixed lanes
+        if lanes == .mixed {
             let ff = featFlagsBuf.contents().bindMemory(to: UInt8.self, capacity: cols)
-            for f in 0..<cols where narrow[f] { ff[f] = 2 }
+            var live: [UInt32] = []
+            for f in 0..<cols {
+                if narrow[f] { ff[f] = 2 }
+                let used = narrow[f] ? Array(0..<14) + [nBins - 2, nBins - 1] : Array(0..<nBins)
+                live += used.map { UInt32(f * nBins + $0) }
+            }
+            numLive = live.count
+            liveBinsBuf = engine.makeBuffer(live)
+            scanOrderBuf = engine.makeBuffer(
+                ((0..<cols).filter { narrow[$0] } + (0..<cols).filter { !narrow[$0] }).map { UInt32($0) })
         }
+        let liveSlots = numLive != 0 ? numLive : cols * nBins          // threads per histogram slice
 
         // --- Persistent buffers -------------------------------------------
         let ghBuf = engine.makeBuffer(length: rows * 8)          // float2 (grad, hess)
@@ -1201,6 +1219,7 @@ public final class MacBooster {
             q.colLevels = UInt32(colLevelCount); q.treeSeed = colTreeSeed
             q.byNode = params.colsampleByNode; q.nodeFromSpec = spec ? 1 : 0
             q.icActive = icActive
+            q.ordered = lanes == .mixed ? 1 : 0
             return q
         }
         // Histogram build plan, per tree: which features get histograms (the
@@ -1257,7 +1276,7 @@ public final class MacBooster {
             var lanesOf = [UInt32](repeating: 0, count: hTiles)
             for f in 0..<cols {
                 let build = mask[f] != 0 || f == 0
-                bm[f] = build ? (narrow[f] ? 3 : 1) : 0     // bit 1: narrow (mixed lanes)
+                bm[f] = build ? 1 : 0
                 guard build else { continue }
                 if fourBit[f] { sel4.append(UInt32(f)) } else { sel8.append(UInt32(f)) }
                 lanesOf[packTile[f]] |= 1 << UInt32(packLane[f])
@@ -1749,7 +1768,7 @@ public final class MacBooster {
             lambda: lambda, learningRate: lr,
             minSplitGain: params.minSplitGain, catSmooth: params.catSmooth,
             minDataPerGroup: Float(params.minDataPerGroup), numCat: UInt32(catIndex.count),
-                                alpha: params.regAlpha, maxDelta: params.maxDeltaStep)
+            alpha: params.regAlpha, maxDelta: params.maxDeltaStep, numLive: UInt32(numLive))
         let maxSegGroups = (rows + lwSpg - 1) / lwSpg
         func growLeafWiseTree(t: Int, classIdx: Int) throws {
             gossActive = params.goss && t >= gossWarmup
@@ -1913,15 +1932,15 @@ public final class MacBooster {
                        threadgroup: tg1D, threadgroupGrid: true)
             e.dispatch("finalize_histograms",
                        buffers: [leafSegCountBuf, nodeSlotIdentBuf, accBuf,
-                                 histPoolBuf, activeMax, buildMaskBuf],
+                                 histPoolBuf, activeMax, buildMaskBuf, liveBinsBuf],
                        params: FinParams(numFeatures: UInt32(cols), numBins: UInt32(nBins),
-                                         numNodes: 1, samplesPerGroup: UInt32(lwSpg), precise: preciseHess),
-                       grid: MTLSize(width: cols * nBins, height: 1, depth: 1),
+                                         numNodes: 1, samplesPerGroup: UInt32(lwSpg), precise: preciseHess, numLive: UInt32(numLive)),
+                       grid: MTLSize(width: liveSlots, height: 1, depth: 1),
                        threadgroup: tg1D)
             e.dispatch("find_splits",
                        buffers: [histPoolBuf, featFlagsBuf, featMaskBuf,
                                  monotoneBuf, splitResBuf, statsBuf, nodeSlotIdentBuf, levelMaskBuf, levelListBuf, levelListBuf,
-                                 nodeSplitsBuf, icSetsBuf],
+                                 nodeSplitsBuf, icSetsBuf, scanOrderBuf],
                        params: colP(SplitParams(numFeatures: UInt32(cols),
                                            numBins: UInt32(nBins), numNodes: 1,
                                            lambda: lambda,
@@ -1981,20 +2000,20 @@ public final class MacBooster {
                                offsets: [0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0])
                     engine.dispatch(cb, "finalize_histograms",
                                buffers: [lwSegIOBuf, lwSlotMapBuf, accBuf,
-                                         histPoolBuf, activeMax, buildMaskBuf],
+                                         histPoolBuf, activeMax, buildMaskBuf, liveBinsBuf],
                                params: FinParams(numFeatures: UInt32(cols),
                                                  numBins: UInt32(nBins), numNodes: 1,
-                                                 samplesPerGroup: UInt32(lwSpg), precise: preciseHess),
-                               grid: MTLSize(width: cols * nBins, height: 1, depth: 1),
-                               threadgroup: tg1D, offsets: [4, 0, 0, 0, 0, 0])
+                                                 samplesPerGroup: UInt32(lwSpg), precise: preciseHess, numLive: UInt32(numLive)),
+                               grid: MTLSize(width: liveSlots, height: 1, depth: 1),
+                               threadgroup: tg1D, offsets: [4, 0, 0, 0, 0, 0, 0])
                     engine.dispatchIndirect(cb, "subtract_slot",
-                               buffers: [histPoolBuf, lwSpecBuf, buildMaskBuf],
+                               buffers: [histPoolBuf, lwSpecBuf, buildMaskBuf, liveBinsBuf],
                                params: lwParams,
                                indirect: lwArgsSub, threadgroup: tg1D)
                     engine.dispatchIndirect(cb, "find_splits",
                                buffers: [histPoolBuf, featFlagsBuf, featMaskBuf,
                                          monotoneBuf, splitResBuf, statsBuf, lwSlotMapBuf, levelMaskBuf, levelListBuf, lwSpecBuf,
-                                 nodeSplitsBuf, icSetsBuf],
+                                 nodeSplitsBuf, icSetsBuf, scanOrderBuf],
                                params: colP(SplitParams(numFeatures: UInt32(cols),
                                                    numBins: UInt32(nBins), numNodes: 2,
                                                    lambda: lambda,
@@ -2062,21 +2081,21 @@ public final class MacBooster {
                            offsets: [0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0])
                 engine.dispatch(cb, "finalize_histograms",
                            buffers: [lwSegIOBuf, lwSlotMapBuf, accBuf,
-                                     histPoolBuf, activeMax, buildMaskBuf],
+                                     histPoolBuf, activeMax, buildMaskBuf, liveBinsBuf],
                            params: FinParams(numFeatures: UInt32(cols),
                                              numBins: UInt32(nBins), numNodes: 1,
-                                             samplesPerGroup: UInt32(lwSpg), precise: preciseHess),
-                           grid: MTLSize(width: cols * nBins, height: 1, depth: 1),
-                           threadgroup: tg1D, offsets: [4, 0, 0, 0, 0, 0])
+                                             samplesPerGroup: UInt32(lwSpg), precise: preciseHess, numLive: UInt32(numLive)),
+                           grid: MTLSize(width: liveSlots, height: 1, depth: 1),
+                           threadgroup: tg1D, offsets: [4, 0, 0, 0, 0, 0, 0])
                 engine.dispatch(cb, "subtract_slot",
-                           buffers: [histPoolBuf, lwSpecBuf, buildMaskBuf],
+                           buffers: [histPoolBuf, lwSpecBuf, buildMaskBuf, liveBinsBuf],
                            params: lwParams,
-                           grid: MTLSize(width: sliceLen, height: 1, depth: 1),
+                           grid: MTLSize(width: liveSlots * histChannels, height: 1, depth: 1),
                            threadgroup: tg1D)
                 engine.dispatch(cb, "find_splits",
                            buffers: [histPoolBuf, featFlagsBuf, featMaskBuf,
                                      monotoneBuf, splitResBuf, statsBuf, lwSlotMapBuf, levelMaskBuf, levelListBuf, lwSpecBuf,
-                                 nodeSplitsBuf, icSetsBuf],
+                                 nodeSplitsBuf, icSetsBuf, scanOrderBuf],
                            params: colP(SplitParams(numFeatures: UInt32(cols),
                                                numBins: UInt32(nBins), numNodes: 2,
                                                lambda: lambda,
@@ -2449,20 +2468,22 @@ public final class MacBooster {
                                         indirect: histArgsL[d], threadgroup: tg1D)
                 e.dispatch("finalize_histograms",
                            buffers: [buildCountL[d], nodeSlotIdentBuf, accBuf, histCurBuf,
-                                     samplingActive ? maxWGHBuf : maxGHBuf, buildMaskBuf],
+                                     samplingActive ? maxWGHBuf : maxGHBuf, buildMaskBuf, liveBinsBuf],
                            params: FinParams(numFeatures: UInt32(cols), numBins: UInt32(nBins),
                                              numNodes: UInt32(numLevel),
-                                             samplesPerGroup: UInt32(samplesPerGroup), precise: preciseHess),
-                           grid: MTLSize(width: cols * nBins, height: numLevel, depth: 1),
+                                             samplesPerGroup: UInt32(samplesPerGroup), precise: preciseHess, numLive: UInt32(numLive)),
+                           grid: MTLSize(width: liveSlots, height: numLevel, depth: 1),
                            threadgroup: tg1D)
                 if d > 0 {
                     let sliceLen = cols * nBins * histChannels
                     e.dispatch("subtract_histograms",
                                     buffers: [histPrevBuf, histCurBuf, deriveMapBuf, numDeriveBuf,
-                                              buildMaskBuf],
+                                              buildMaskBuf, liveBinsBuf],
                                     params: SubParams(sliceLen: UInt32(sliceLen),
-                                                      featStride: UInt32(nBins * histChannels)),
-                                    grid: MTLSize(width: sliceLen, height: numLevel / 2, depth: 1),
+                                                      featStride: UInt32(nBins * histChannels),
+                                                      numLive: UInt32(numLive)),
+                                    grid: MTLSize(width: liveSlots * histChannels,
+                                                  height: numLevel / 2, depth: 1),
                                     threadgroup: tg1D)
                 }
                 let simdSplits = simdSplitsAt(numLevel)
@@ -2470,7 +2491,7 @@ public final class MacBooster {
                                 buffers: [histCurBuf, featFlagsBuf, featMaskBuf,
                                           monotoneBuf, splitResBuf, statsBuf,
                                           nodeSlotIdentBuf, levelMaskBuf, levelListBuf, levelListBuf,
-                                 nodeSplitsBuf, icSetsBuf],
+                                 nodeSplitsBuf, icSetsBuf] + (simdSplits ? [] : [scanOrderBuf]),
                                 params: colP(SplitParams(numFeatures: UInt32(cols),
                                                     numBins: UInt32(nBins),
                                                     numNodes: UInt32(numLevel),

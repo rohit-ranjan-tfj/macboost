@@ -581,7 +581,10 @@ struct HistParams {
 // bin and the missing bin, packed as 14 and 15 (compact_bins_mixed), and
 // written back to numBins - 2 and numBins - 1 here. Its other bins are never
 // written and stay zero, which is what the 8-bit path writes there.
-template <bool PRECISE, uint MODE>
+// BIN4: the tile holds 16 features of 4 bits. A compile-time constant, so the
+// per-row loop has fixed bounds and shifts in every mode; the mode 2 kernels
+// pick one of the two instantiations per threadgroup.
+template <bool PRECISE, uint MODE, bool BIN4>
 inline void build_hist_impl(
     device const uchar  *binsRaw, device const uint *ghq, device const uint *order,
     device const uint   *nodeStart, device const uint *nodeCount, device float *hist,
@@ -597,11 +600,9 @@ inline void build_hist_impl(
     constexpr uint STRIDE = MODE == 0u ? TILE_F : 16u;   // featMap entries per tile
     uint tile = MODE == 0u ? (tileEntry & 0xFFFFFFu) : (tileEntry & 0xFFFFu);
     uint laneMask = MODE == 0u ? (tileEntry >> 24) : (tileEntry >> 16);
-    // Uniform per threadgroup; a compile-time constant in modes 0 and 1.
-    const bool BIN4 = MODE == 1u || (MODE == 2u && tile < p.wideStart);
-    const uint LANES = BIN4 ? 16u : TILE_F;
-    const uint LBITS = BIN4 ? 4u : 8u;                // bins per lane = 1 << LBITS
-    const uint TABLE = LANES << LBITS;
+    constexpr uint LANES = BIN4 ? 16u : TILE_F;
+    constexpr uint LBITS = BIN4 ? 4u : 8u;            // bins per lane = 1 << LBITS
+    constexpr uint TABLE = LANES << LBITS;
     uint slot = nodeSlot[node];
     uint count = nodeCount[node];
     uint blockStart = tg.x * p.samplesPerGroup;
@@ -712,7 +713,7 @@ kernel void build_histograms(BUILD_HIST_ARGS)
 {
     threadgroup atomic_int  lg[TILE_F * 256];
     threadgroup atomic_uint lhc[TILE_F * 256];
-    build_hist_impl<false, 0u>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH, nodeSlot,
+    build_hist_impl<false, 0u, false>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH, nodeSlot,
                            acc, tileList, featMap, p, tg, tid, lg, lhc, lhc);
 }
 
@@ -721,7 +722,7 @@ kernel void build_histograms_precise(BUILD_HIST_ARGS)
     threadgroup atomic_int  lg[TILE_F * 256];
     threadgroup atomic_uint lh[TILE_F * 256];
     threadgroup atomic_uint lc[TILE_F * 256];
-    build_hist_impl<true, 0u>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH, nodeSlot,
+    build_hist_impl<true, 0u, false>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH, nodeSlot,
                           acc, tileList, featMap, p, tg, tid, lg, lh, lc);
 }
 
@@ -729,7 +730,7 @@ kernel void build_histograms4(BUILD_HIST_ARGS)
 {
     threadgroup atomic_int  lg[256];
     threadgroup atomic_uint lhc[256];
-    build_hist_impl<false, 1u>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH, nodeSlot,
+    build_hist_impl<false, 1u, true>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH, nodeSlot,
                                  acc, tileList, featMap, p, tg, tid, lg, lhc, lhc);
 }
 
@@ -738,7 +739,7 @@ kernel void build_histograms4_precise(BUILD_HIST_ARGS)
     threadgroup atomic_int  lg[256];
     threadgroup atomic_uint lh[256];
     threadgroup atomic_uint lc[256];
-    build_hist_impl<true, 1u>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH, nodeSlot,
+    build_hist_impl<true, 1u, true>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH, nodeSlot,
                                 acc, tileList, featMap, p, tg, tid, lg, lh, lc);
 }
 
@@ -746,8 +747,12 @@ kernel void build_histograms_mixed(BUILD_HIST_ARGS)
 {
     threadgroup atomic_int  lg[TILE_F * 256];
     threadgroup atomic_uint lhc[TILE_F * 256];
-    build_hist_impl<false, 2u>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH, nodeSlot,
-                               acc, tileList, featMap, p, tg, tid, lg, lhc, lhc);
+    if ((tileList[tg.y] & 0xFFFFu) < p.wideStart)     // uniform per threadgroup
+        build_hist_impl<false, 2u, true>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH,
+                                         nodeSlot, acc, tileList, featMap, p, tg, tid, lg, lhc, lhc);
+    else
+        build_hist_impl<false, 2u, false>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH,
+                                          nodeSlot, acc, tileList, featMap, p, tg, tid, lg, lhc, lhc);
 }
 
 kernel void build_histograms_mixed_precise(BUILD_HIST_ARGS)
@@ -755,8 +760,12 @@ kernel void build_histograms_mixed_precise(BUILD_HIST_ARGS)
     threadgroup atomic_int  lg[TILE_F * 256];
     threadgroup atomic_uint lh[TILE_F * 256];
     threadgroup atomic_uint lc[TILE_F * 256];
-    build_hist_impl<true, 2u>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH, nodeSlot,
-                              acc, tileList, featMap, p, tg, tid, lg, lh, lc);
+    if ((tileList[tg.y] & 0xFFFFu) < p.wideStart)
+        build_hist_impl<true, 2u, true>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH,
+                                        nodeSlot, acc, tileList, featMap, p, tg, tid, lg, lh, lc);
+    else
+        build_hist_impl<true, 2u, false>(binsRaw, ghq, order, nodeStart, nodeCount, hist, maxGH,
+                                         nodeSlot, acc, tileList, featMap, p, tg, tid, lg, lh, lc);
 }
 
 struct CompactParams { uint numSamples; uint numFeatures; uint numBins; uint wideStart; };
@@ -836,14 +845,19 @@ kernel void compact_bins_mixed(
     dst[(ulong)ct * p.numSamples + i] = uint2(w[0], w[1]);
 }
 
-// A build mask value with bit 1 set marks a narrow feature of a mixed-lane
-// fit: only bins 0..13, numBins - 2 and numBins - 1 ever hold anything.
-inline bool narrow_empty_bin(uchar mask, uint b, uint numBins) {
-    return (mask & 2) != 0 && b >= 14u && b + 2u < numBins;
+// Mixed lanes: a narrow feature only ever uses bins 0..13, numBins - 2 and
+// numBins - 1, so the kernels that visit every bin of a histogram slice visit
+// a list instead: `liveBins` holds the numLive slots that can hold rows, each
+// as feature * numBins + bin. numLive == 0 means every slot (no list).
+inline uint live_len(uint numLive, uint sliceLen) {       // threads for a slice, one per channel
+    return numLive != 0u ? numLive * HIST_CH : sliceLen;
+}
+inline uint live_slot(device const uint *liveBins, uint numLive, uint x) {
+    return numLive != 0u ? liveBins[x / HIST_CH] * HIST_CH + x % HIST_CH : x;
 }
 
 struct FinParams { uint numFeatures; uint numBins; uint numNodes; uint samplesPerGroup;
-                   uint precise; };
+                   uint precise; uint numLive; };
 
 // Convert multi-group nodes' exact integer sums to the float histograms
 // (same dequantisation as the single-group path) and reset the
@@ -856,13 +870,15 @@ kernel void finalize_histograms(
     device float        *hist      [[buffer(3)]],
     device const uint   *maxGH     [[buffer(4)]],
     device const uchar  *buildMask [[buffer(5)]],   // per feature: built this tree
-    constant FinParams  &p         [[buffer(6)]],
+    device const uint   *liveBins  [[buffer(6)]],
+    constant FinParams  &p         [[buffer(7)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    uint j = gid.x, node = gid.y;              // j = feature * numBins + bin
-    if (j >= p.numFeatures * p.numBins || node >= p.numNodes) return;
-    uchar built = buildMask[j / p.numBins];
-    if (built == 0 || narrow_empty_bin(built, j % p.numBins, p.numBins)) return;
+    uint node = gid.y;
+    if (gid.x >= (p.numLive != 0u ? p.numLive : p.numFeatures * p.numBins)
+        || node >= p.numNodes) return;
+    uint j = p.numLive != 0u ? liveBins[gid.x] : gid.x;   // j = feature * numBins + bin
+    if (buildMask[j / p.numBins] == 0) return;
     if (nodeCount[node] <= p.samplesPerGroup) return;   // single-group or dead node
     device uint *a = acc + ((ulong)node * p.numFeatures * p.numBins + j) * ACC_WORDS;
     uint w0 = a[0], w1 = a[1], w2 = a[2], w3 = a[3], cnt = a[4];
@@ -879,7 +895,7 @@ kernel void finalize_histograms(
     hw[2] = float(cnt);
 }
 
-struct SubParams { uint sliceLen; uint featStride; };   // sliceLen = F * bins * 3, featStride = bins * 3
+struct SubParams { uint sliceLen; uint featStride; uint numLive; };   // sliceLen = F * bins * 3, featStride = bins * 3
 
 // LightGBM's histogram-subtraction trick: the larger child's histogram is
 // parent - smallerChild, computed bin-wise. `map` holds (derive, parent,
@@ -891,14 +907,13 @@ kernel void subtract_histograms(
     device const uint  *map       [[buffer(2)]],
     device const uint  *numDerive [[buffer(3)]],
     device const uchar *buildMask [[buffer(4)]],   // features not built this tree are skipped
-    constant SubParams &p         [[buffer(5)]],
+    device const uint  *liveBins  [[buffer(5)]],
+    constant SubParams &p         [[buffer(6)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    uint j = gid.x;
-    if (j >= p.sliceLen || gid.y >= numDerive[0]) return;
-    uchar built = buildMask[j / p.featStride];
-    if (built == 0
-        || narrow_empty_bin(built, (j % p.featStride) / HIST_CH, p.featStride / HIST_CH)) return;
+    if (gid.x >= live_len(p.numLive, p.sliceLen) || gid.y >= numDerive[0]) return;
+    uint j = live_slot(liveBins, p.numLive, gid.x);
+    if (buildMask[j / p.featStride] == 0) return;
     uint d = map[gid.y * 3], par = map[gid.y * 3 + 1], sib = map[gid.y * 3 + 2];
     cur[(ulong)d * p.sliceLen + j] =
         prev[(ulong)par * p.sliceLen + j] - cur[(ulong)sib * p.sliceLen + j];
@@ -916,6 +931,7 @@ struct SplitParams {
     // nodeFromSpec: leaf-wise pair search, heap ids from the spec word.
     uint colLevels; uint treeSeed; float byNode; uint nodeFromSpec;
     uint icActive;                 // interaction constraints on
+    uint ordered;                  // find_splits takes features in scanOrder (mixed lanes)
 };
 
 // LWSpec word holding the heap id of the child evaluated in row 0 (the
@@ -1119,11 +1135,16 @@ kernel void find_splits(
     device const uint   *lwSpec    [[buffer(9)]],
     device const NodeSplit *splits [[buffer(10)]],  // this tree's splits (heap ids)
     device const uint2  *icSets    [[buffer(11)]],
-    constant SplitParams &p        [[buffer(12)]],
+    device const uint   *scanOrder [[buffer(12)]],
+    constant SplitParams &p        [[buffer(13)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    uint f = gid.x, node = gid.y;
-    if (f >= p.numFeatures || node >= p.numNodes) return;
+    uint node = gid.y;
+    if (gid.x >= p.numFeatures || node >= p.numNodes) return;
+    // Mixed lanes: threads take the features in scanOrder, narrow ones first. The 32
+    // threads of a SIMD group run as long as the longest scan among them, so a
+    // feature with 254 bins to scan would hold 31 neighbours with 14 to its length.
+    uint f = p.ordered != 0u ? scanOrder[gid.x] : gid.x;
     if (featFlags[f] == 1) return;            // find_splits_cat owns these
     uint scanBins = featFlags[f] == 2 ? min(14u, p.numBins - 2u) : p.numBins - 2u;   // 2 = narrow
     // Liveness guard: dead nodes' histogram slices are never zeroed nor
@@ -1405,6 +1426,7 @@ struct LWParams {
     uint numFeatures; uint numBins; uint numTiles; uint numSamples;
     float lambda; float learningRate; float minSplitGain; float catSmooth;
     float minDataPerGroup; uint numCat; float alpha; float maxDelta;
+    uint numLive;
 };
 
 struct LWOpen {
@@ -1554,12 +1576,13 @@ kernel void subtract_slot(
     device float        *hist [[buffer(0)]],
     device const LWSpec *spec [[buffer(1)]],
     device const uchar  *buildMask [[buffer(2)]],
-    constant LWParams   &p    [[buffer(3)]],
-    uint j [[thread_position_in_grid]])
+    device const uint   *liveBins  [[buffer(3)]],
+    constant LWParams   &p    [[buffer(4)]],
+    uint x [[thread_position_in_grid]])
 {
-    if (!spec->active || j >= p.sliceLen) return;
-    uchar built = buildMask[j / (p.numBins * HIST_CH)];
-    if (built == 0 || narrow_empty_bin(built, (j / HIST_CH) % p.numBins, p.numBins)) return;
+    if (!spec->active || x >= live_len(p.numLive, p.sliceLen)) return;
+    uint j = live_slot(liveBins, p.numLive, x);
+    if (buildMask[j / (p.numBins * HIST_CH)] == 0) return;
     hist[(ulong)spec->parentSlot * p.sliceLen + j] -=
         hist[(ulong)spec->childSlot * p.sliceLen + j];
 }
@@ -1911,7 +1934,7 @@ kernel void leaf_step(
                     argsBuild[0] = (spec->smallCount + p.samplesPerGroup - 1)
                         / p.samplesPerGroup;
                     argsBuild[1] = p.numTiles; argsBuild[2] = 1;
-                    argsSub[0] = (p.sliceLen + TG_SIZE - 1) / TG_SIZE;
+                    argsSub[0] = (live_len(p.numLive, p.sliceLen) + TG_SIZE - 1) / TG_SIZE;
                     argsSub[1] = 1; argsSub[2] = 1;
                     argsFind[0] = (p.numFeatures + TG_SIZE - 1) / TG_SIZE;
                     argsFind[1] = 2; argsFind[2] = 1;
