@@ -239,6 +239,7 @@ struct BinParams {
     var numSamples: UInt32; var numFeatures: UInt32; var numBins: UInt32
     var rowStride: UInt32; var colStride: UInt32
     var useRows: UInt32 = 0
+    var row0: UInt32 = 0; var feat0: UInt32 = 0
 }
 private struct RankParams {
     var numSamples: UInt32; var numGroups: UInt32; var topK: UInt32; var kind: UInt32
@@ -653,8 +654,7 @@ public final class MacBooster {
                                           colStride: UInt32(rows)),
                         grid: MTLSize(width: rows, height: cols, depth: 1),
                         threadgroup: MTLSize(width: tgSize, height: 1, depth: 1))
-        cb.commit()
-        cb.waitUntilCompleted()
+        try engine.run(cb)
         let bins = [UInt8](UnsafeBufferPointer(
             start: binsBuf.contents().bindMemory(to: UInt8.self, capacity: binsBuf.length),
             count: rows * numTiles * tileF))
@@ -780,13 +780,10 @@ public final class MacBooster {
         // same row groups, splits and thresholds as the requested count and
         // enable the 4-bit histogram path. MACBOOST_BIN_AUTO=0 disables it.
         var rawEdges: [Float]?
-        var rawXBuf: MTLBuffer?
         var nBinsChosen = gpuBinned?.numBins ?? prebinned?.numBins ?? params.numBins
         if gpuBinned == nil && prebinned == nil, let X {
-            // Zero-copy when the caller's matrix is page-aligned (fork).
-            let xBuf = engine.borrowOrCopy(X.base, length: rows * cols * 4)
-            rawXBuf = xBuf
-            let (e, nb) = try computeRawEdges(view: X, xBuf: xBuf, numBins: nBinsChosen,
+            try engine.checkBufferLength(rows * ((cols + tileF - 1) / tileF) * tileF, "the binned matrix")
+            let (e, nb) = try computeRawEdges(view: X, numBins: nBinsChosen,
                                        categorical: categorical, mode: params.binMode)
             nBinsChosen = nb
             rawEdges = e
@@ -840,42 +837,24 @@ public final class MacBooster {
             edges = rawEdges!
             binsBuf = engine.makeBuffer(length: rows * numTiles * tileF)
         }
-        do {
+        if prebinned == nil && gpuBinned == nil {
+            // Zero-copy when the caller's matrix is page-aligned (fork).
+            try binFloats(X!, edges: edges, numBins: nBins, featFlags: featFlagsBuf, into: binsBuf)
+        }
+        if let v = valid, let vb = validBinsBuf, v.binned == nil {
             let cb = engine.queue.makeCommandBuffer()!
-            var needsCommit = false
-            if prebinned == nil && gpuBinned == nil {
-                let edgesBuf = engine.makeBuffer(edges)
-                let xBuf = rawXBuf!
-                engine.dispatch(cb, "bin_data",
-                                buffers: [xBuf, edgesBuf, binsBuf, featFlagsBuf],
-                                params: BinParams(numSamples: UInt32(rows),
-                                                  numFeatures: UInt32(cols),
-                                                  numBins: UInt32(nBins),
-                                                  rowStride: UInt32(X!.rowStride),
-                                                  colStride: UInt32(X!.colStride)),
-                                grid: MTLSize(width: rows, height: cols, depth: 1),
-                                threadgroup: MTLSize(width: tgSize, height: 1, depth: 1))
-                needsCommit = true
-            }
-            if let v = valid, let vb = validBinsBuf, v.binned == nil {
-                let edgesBuf = engine.makeBuffer(edges)
-                let vxBuf = engine.makeBuffer(v.featureMajor)
-                engine.dispatch(cb, "bin_data",
-                                buffers: [vxBuf, edgesBuf, vb, featFlagsBuf],
-                                params: BinParams(numSamples: UInt32(v.rows),
-                                                  numFeatures: UInt32(cols),
-                                                  numBins: UInt32(nBins),
-                                                  rowStride: 1,
-                                                  colStride: UInt32(v.rows)),
-                                grid: MTLSize(width: v.rows, height: cols, depth: 1),
-                                threadgroup: MTLSize(width: tgSize, height: 1, depth: 1))
-                needsCommit = true
-            }
-            if needsCommit {
-                cb.commit()
-                cb.waitUntilCompleted()
-            }
-        } // raw X + edges buffers released here
+            engine.dispatch(cb, "bin_data",
+                            buffers: [engine.makeBuffer(v.featureMajor), engine.makeBuffer(edges), vb,
+                                      featFlagsBuf],
+                            params: BinParams(numSamples: UInt32(v.rows),
+                                              numFeatures: UInt32(cols),
+                                              numBins: UInt32(nBins),
+                                              rowStride: 1,
+                                              colStride: UInt32(v.rows)),
+                            grid: MTLSize(width: v.rows, height: cols, depth: 1),
+                            threadgroup: MTLSize(width: tgSize, height: 1, depth: 1))
+            try engine.run(cb)
+        }
         timings.binning = Clock.since(t0)
 
         // Histogram lanes (fork, see HistLanes): packed 4-bit, mixed, or the
@@ -1252,6 +1231,9 @@ public final class MacBooster {
         // puts it after binning and before the tree that asked). A fit whose
         // trees all read compact copies never needs it.
         var packedBuf: MTLBuffer?
+        // Committed while a tree is being encoded, so it cannot be waited for
+        // (and fail) there: drainPending checks it with the first tree.
+        var packedCB: MTLCommandBuffer?
         func packedBins() -> MTLBuffer {
             if let b = packedBuf { return b }
             let b = engine.makeBuffer(length: rows * hTiles * 8)
@@ -1262,6 +1244,7 @@ public final class MacBooster {
                             grid: MTLSize(width: rows, height: hTiles, depth: 1),
                             threadgroup: MTLSize(width: tgSize, height: 1, depth: 1))
             cb.commit()
+            packedCB = cb
             packedBuf = b
             return b
         }
@@ -1542,8 +1525,7 @@ public final class MacBooster {
                 }
             }
             e.end()
-            cb.commit()
-            cb.waitUntilCompleted()
+            try engine.run(cb)
         } else if let im = initModel, let X {
             // Warm start: running predictions begin at the init model's raw
             // scores; its trees become the ensemble prefix. (Feature-major
@@ -1613,7 +1595,7 @@ public final class MacBooster {
             let cb = engine.queue.makeCommandBuffer()!
             engine.dispatch(cb, "iota", buffers: [orderIdentBuf],
                             params: UInt32(rows), grid: rowGrid, threadgroup: tg1D)
-            cb.commit()
+            try engine.run(cb)
         }
 
         trees = initModel?.trees ?? []
@@ -1639,10 +1621,14 @@ public final class MacBooster {
         var dartWeights = [Float]()
         var dartSplits = [MTLBuffer](), dartCats = [MTLBuffer]()
         var dartDrop = [Int]()
-        func drainPending(keep: Int) {
+        func drainPending(keep: Int) throws {
             while pending.count > keep {
                 let (idx, pcb) = pending.removeFirst()
-                pcb.waitUntilCompleted()
+                if let cb = packedCB {
+                    try engine.wait(cb)
+                    packedCB = nil
+                }
+                try engine.wait(pcb)
                 let k = idx % pipelineDepth
                 let nsPtr = nodeSplitsBufs[k].contents()
                     .bindMemory(to: NodeSplit.self, capacity: totalNodes)
@@ -1715,7 +1701,7 @@ public final class MacBooster {
         }
         // preds += sum of mul x tree j over the training rows (and, with
         // validMul, the validation rows), for fit trees j; waits.
-        func dartAdd(_ terms: [(j: Int, mul: Float, validMul: Float)]) {
+        func dartAdd(_ terms: [(j: Int, mul: Float, validMul: Float)]) throws {
             guard !terms.isEmpty else { return }
             let cb = engine.queue.makeCommandBuffer()!
             let e = engine.beginCompute(cb)
@@ -1740,8 +1726,7 @@ public final class MacBooster {
                 }
             }
             e.end()
-            cb.commit()
-            cb.waitUntilCompleted()
+            try engine.run(cb)
         }
 
         // --- Leaf-wise (best-first) growth: device-driven -------------------
@@ -2152,7 +2137,7 @@ public final class MacBooster {
             cb.commit()
 
             if leafRenewal {
-                cb.waitUntilCompleted()
+                try engine.wait(cb)
                 let lvPtr = leafValuesBuf.contents()
                     .bindMemory(to: Float.self, capacity: totalNodes)
                 let leafIdxPtr = leafIdxBuf.contents().bindMemory(to: Int32.self, capacity: rows)
@@ -2249,14 +2234,14 @@ public final class MacBooster {
             if dart && classIdx == 0 {
                 // Gradients this round see the model without the dropped trees.
                 t0 = Clock.now()
-                drainPending(keep: 0)
+                try drainPending(keep: 0)
                 dartDrop = dartSelect()
-                dartAdd(dartDrop.map { ($0, -1, 0) })
+                try dartAdd(dartDrop.map { ($0, -1, 0) })
                 timings.cpuDecide += Clock.since(t0)
             }
             if customGrad {
                 t0 = Clock.now()
-                drainPending(keep: 0)
+                try drainPending(keep: 0)
                 try applyCustomGradients()
                 timings.cpuDecide += Clock.since(t0)
             }
@@ -2604,7 +2589,7 @@ public final class MacBooster {
                 roundCB = nil
             }
             if leafRenewal {
-                cb.waitUntilCompleted()
+                try engine.wait(cb)
                 // Per-leaf residual quantiles from a stride subsample.
                 let leafIdxPtr = leafIdxBuf.contents().bindMemory(to: Int32.self, capacity: rows)
                 let lvPtr = leafValuesBuf.contents().bindMemory(to: Float.self, capacity: totalNodes)
@@ -2664,7 +2649,7 @@ public final class MacBooster {
             let needAll = (valid != nil && roundDone && !asyncEval) || logNow || isLast
                 || (dart && roundDone)
             t0 = Clock.now()
-            drainPending(keep: needAll ? 0 : pipelineDepth - 1)
+            try drainPending(keep: needAll ? 0 : pipelineDepth - 1)
             if dart && roundDone {
                 // XGBoost Dart::NormalizeTrees for the K trees just added.
                 let newIdx = Array((dartWeights.count)..<(trees.count - initTreeCount))
@@ -2679,7 +2664,7 @@ public final class MacBooster {
                     wNew = params.dartNormalizeForest ? factor : Float(1.0 / (Double(k) + Double(lrD)))
                     // Train preds lack the dropped trees; valid preds still
                     // hold them at their old weight. New trees went in at 1.
-                    dartAdd(dartDrop.map { ($0, factor, factor - 1) }
+                    try dartAdd(dartDrop.map { ($0, factor, factor - 1) }
                             + newIdx.map { ($0, wNew - 1, wNew - 1) })
                     for j in dartDrop {
                         dartWeights[j] *= factor
@@ -2717,7 +2702,7 @@ public final class MacBooster {
                     while let f = pendingEvals.first,
                           needAll || pendingEvals.count >= evalRing - 1
                             || f.cb.status == .completed {
-                        f.cb.waitUntilCompleted()
+                        try engine.wait(f.cb)
                         toScore.append((f.round, evalSnaps[f.round % evalRing]))
                         pendingEvals.removeFirst()
                     }
@@ -2753,7 +2738,7 @@ public final class MacBooster {
             if stopped {
                 // Async: later rounds may be in flight; finish them (their
                 // trees are dropped with the rest past bestIter).
-                drainPending(keep: 0)
+                try drainPending(keep: 0)
                 pendingEvals.removeAll()
                 timings.finalize += Clock.since(t0)
                 break
@@ -2767,6 +2752,17 @@ public final class MacBooster {
             if earlyStoppingRounds > 0 && trees.count > initTreeCount + bestIter * K {
                 trees.removeSubrange((initTreeCount + bestIter * K)...)
             }
+        }
+
+        // Trees without a single split, on labels that vary, are a model that
+        // predicts a constant: worth a word, whatever the reason.
+        if initTreeCount == 0, !trees.isEmpty, trees.allSatisfy({ $0.feature[0] < 0 }),
+           labels.min() != labels.max() {
+            let w = "no tree has a split although the labels vary, so the model predicts a "
+                + "constant (is the regularisation too strong for the data, e.g. "
+                + "min_child_weight or gamma, or do the features not vary?)"
+            fitWarnings.append(w)
+            progress?(w)
         }
 
         forestCache = nil
@@ -3253,8 +3249,10 @@ public final class MacBooster {
                                              transform: 0),
                         grid: MTLSize(width: rows, height: 1, depth: 1),
                         threadgroup: MTLSize(width: tgSize, height: 1, depth: 1))
-        cb.commit()
-        cb.waitUntilCompleted()
+        // predict does not throw: when the GPU fails the pass, the CPU does it.
+        guard (try? engine.run(cb)) != nil else {
+            return predictCPU(featureMajor: X, rows: rows, cols: cols, numTrees: numTrees)
+        }
         return [Float](UnsafeBufferPointer(
             start: outBuf.contents().bindMemory(to: Float.self, capacity: rows * K),
             count: rows * K))

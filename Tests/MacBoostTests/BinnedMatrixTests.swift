@@ -167,6 +167,55 @@ final class BinnedMatrixTests: XCTestCase {
     }
 
     /// Edges given back as an array, and edges computed from chosen rows.
+    /// A matrix larger than one slice (MACBOOST_BIN_SLICE_BYTES, 1 GiB by default) is
+    /// binned a slice at a time, so that the whole input is never resident on the GPU
+    /// beside the bins. The bins must not depend on the slice size, on the layout of
+    /// the input, or on whether its memory is borrowed (page-aligned) or copied.
+    func testBinningInSlicesGivesTheSameBins() throws {
+        let rows = 1_500, cols = 37, page = Int(getpagesize())
+        let length = (rows * cols * 4 + 2 * page) / page * page
+        let memory = mmap(nil, 2 * length, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0)!
+        defer { munmap(memory, 2 * length) }
+        func bytes(_ m: BinnedMatrix) -> [UInt8] {
+            Array(UnsafeBufferPointer(start: m.bins.contents().assumingMemoryBound(to: UInt8.self),
+                                      count: m.byteCount))
+        }
+        let tool = try MacBooster(params: BoosterParams())
+        var rng = SplitMix64(seed: 11)
+        for shift in [0, 1] {                 // 0: page-aligned, borrowed. 1: one value in, copied.
+            let floats = (memory + shift * 4).bindMemory(to: Float.self, capacity: rows * cols)
+            let codes = (memory + length + shift).bindMemory(to: UInt8.self, capacity: rows * cols)
+            for k in 0..<(rows * cols) {
+                let u = rng.uniform()
+                floats[k] = u < 0.03 ? .nan : Float(u * 8 - 4)
+                codes[k] = u < 0.03 ? 255 : UInt8(u * (k % cols < 30 ? 5 : 200))
+            }
+            for rowMajor in [true, false] {
+                func binBoth() throws -> (BinnedMatrix, BinnedMatrix) {
+                    (try tool.makeBinned(view: MatrixView(base: floats, rows: rows, cols: cols,
+                                                          rowMajor: rowMajor)),
+                     try tool.makeBinned(codes: codes, signed: false, rows: rows, cols: cols,
+                                         rowMajor: rowMajor, missingCode: 255))
+                }
+                unsetenv("MACBOOST_BIN_SLICE_BYTES")
+                let whole = try binBoth()
+                XCTAssertEqual([whole.0.numBins, whole.1.numBins], [256, 256])
+                // One row (or feature) a slice; slices smaller than a page; slices that
+                // start and end inside a page; one slice for the codes and three for the floats.
+                for slice in ["1", "5000", "20000", "100000"] {
+                    setenv("MACBOOST_BIN_SLICE_BYTES", slice, 1)
+                    defer { unsetenv("MACBOOST_BIN_SLICE_BYTES") }
+                    let sliced = try binBoth()
+                    let what = "slices of \(slice) bytes, rowMajor \(rowMajor), shift \(shift)"
+                    XCTAssertEqual(sliced.0.edges, whole.0.edges, what)
+                    XCTAssertEqual(sliced.1.edges, whole.1.edges, what)
+                    XCTAssertTrue(bytes(sliced.0) == bytes(whole.0), "floats, " + what)
+                    XCTAssertTrue(bytes(sliced.1) == bytes(whole.1), "codes, " + what)
+                }
+            }
+        }
+    }
+
     func testEdgesRoundTripAndEdgeRows() throws {
         let cols = 6
         let X = makeData(few: 2, continuous: 4, seed: 9)

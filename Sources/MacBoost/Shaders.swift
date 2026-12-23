@@ -60,11 +60,15 @@ struct BinParams {
     uint numSamples; uint numFeatures; uint numBins;
     uint rowStride; uint colStride;
     uint useRows;        // check_exact_bins: read rows through a row list
+    uint row0; uint feat0;   // bin_data: the grid's first row and feature
 };
 
 // One thread per (sample, feature). Numeric features binary-search the
 // quantile edges; categorical features map the (validated) category id
 // straight to a bin; NaN goes to the reserved missing bin.
+// The grid covers a slice of the matrix, rows from row0 and features from
+// feat0, and X is bound at the slice's first value: a large matrix is binned
+// slice by slice, so that the whole input is never resident beside the bins.
 kernel void bin_data(
     device const float *X         [[buffer(0)]],   // feature-major raw values
     device const float *edges     [[buffer(1)]],   // f * (numBins-2) upper edges
@@ -73,10 +77,10 @@ kernel void bin_data(
     constant BinParams &p         [[buffer(4)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    uint i = gid.x, f = gid.y;
+    uint i = p.row0 + gid.x, f = p.feat0 + gid.y;
     if (i >= p.numSamples || f >= p.numFeatures) return;
     uint dataBins = p.numBins - 1;
-    float v = X[(ulong)i * p.rowStride + (ulong)f * p.colStride];
+    float v = X[(ulong)gid.x * p.rowStride + (ulong)gid.y * p.colStride];
     uchar b;
     if (isnan(v)) {
         b = uchar(dataBins);                        // missing bin
@@ -98,7 +102,9 @@ kernel void bin_data(
 // subsample (tops[f] = largest sampled value, NaN otherwise), flag any row
 // whose value is not exactly its bin's value (a level the sample missed).
 // 8-bit integer codes -> bins through a per-feature 256-entry table (fork).
-struct CodeBinParams { uint numSamples; uint numFeatures; uint rowStride; uint colStride; };
+// A slice of the matrix per dispatch, as in bin_data.
+struct CodeBinParams { uint numSamples; uint numFeatures; uint rowStride; uint colStride;
+                       uint row0; uint feat0; };
 kernel void bin_codes(
     device const uchar *X    [[buffer(0)]],
     device const uchar *lut  [[buffer(1)]],   // f * 256 + code
@@ -106,9 +112,9 @@ kernel void bin_codes(
     constant CodeBinParams &p [[buffer(3)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    uint i = gid.x, f = gid.y;
+    uint i = p.row0 + gid.x, f = p.feat0 + gid.y;
     if (i >= p.numSamples || f >= p.numFeatures) return;
-    uchar c = X[(ulong)i * p.rowStride + (ulong)f * p.colStride];
+    uchar c = X[(ulong)gid.x * p.rowStride + (ulong)gid.y * p.colStride];
     bins[bin_index(f, i, p.numSamples)] = lut[f * 256 + c];
 }
 

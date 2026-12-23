@@ -124,8 +124,7 @@ extension MacBooster {
                                               colStride: UInt32(rows)),
                             grid: MTLSize(width: rows, height: cols, depth: 1),
                             threadgroup: MTLSize(width: 256, height: 1, depth: 1))
-            cb.commit()
-            cb.waitUntilCompleted()
+            try engine.run(cb)
         }
 
         // Double-width shadow matrix, refilled in place each round.
@@ -165,8 +164,7 @@ extension MacBooster {
                                                          seed: roundSeed),
                                 grid: MTLSize(width: rows, height: cols, depth: 1),
                                 threadgroup: MTLSize(width: 256, height: 1, depth: 1))
-                cb.commit()
-                cb.waitUntilCompleted()
+                try engine.run(cb)
 
                 let sb = try MacBooster(params: selParams, engine: engine)
                 try sb.fitImpl(X: nil, prebinned: nil,

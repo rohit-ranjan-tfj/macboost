@@ -7,6 +7,8 @@ public enum MacBoostError: Error, CustomStringConvertible {
     case internalError(String)
     case invalidInput(String)
     case categoricalOutOfRange(feature: Int, value: Float, maxCategories: Int)
+    /// The GPU did not complete a piece of work (e.g. out of memory).
+    case gpu(String)
 
     public var description: String {
         switch self {
@@ -16,6 +18,7 @@ public enum MacBoostError: Error, CustomStringConvertible {
         case .invalidInput(let m): return "Invalid input: \(m)"
         case .categoricalOutOfRange(let f, let v, let maxC):
             return "Categorical feature \(f) has value \(v); expected integer ids in 0..<\(maxC) or NaN"
+        case .gpu(let m): return "GPU error: \(m)"
         }
     }
 }
@@ -73,6 +76,40 @@ final class MetalEngine {
     }
 
     func pipeline(_ name: String) -> MTLComputePipelineState { pipelines[name]! }
+
+    /// Commit `cb` and wait for it; throws if the GPU did not complete it.
+    func run(_ cb: MTLCommandBuffer) throws {
+        cb.commit()
+        try wait(cb)
+    }
+
+    /// Wait for a committed command buffer and throw if the GPU did not
+    /// complete it. A failed command buffer leaves its outputs unwritten, so
+    /// nothing may be built from them: binning that ran out of memory once
+    /// left every row in bin 0, and the fit returned trees without a split.
+    /// Call it with no compute encoder open: a throw past an open encoder
+    /// releases it without endEncoding, which aborts the process.
+    func wait(_ cb: MTLCommandBuffer) throws {
+        cb.waitUntilCompleted()
+        guard cb.status == .error else { return }
+        let err = cb.error as NSError?
+        var what = err?.localizedDescription ?? "a command buffer failed"
+        if let err, err.domain == MTLCommandBufferErrorDomain,
+           err.code == MTLCommandBufferError.outOfMemory.rawValue {
+            what += String(format: " (the buffers one step uses must fit together in the GPU's "
+                           + "working set, %.1f GB on this device)",
+                           Double(device.recommendedMaxWorkingSetSize) / 1e9)
+        }
+        throw MacBoostError.gpu(what)
+    }
+
+    /// Throws when `bytes` is more than one buffer of this device can hold
+    /// (makeBuffer would return nil).
+    func checkBufferLength(_ bytes: Int, _ what: String) throws {
+        guard bytes > device.maxBufferLength else { return }
+        throw MacBoostError.gpu(String(format: "%@ needs %.2f GB in one buffer; this device allows %.2f GB",
+                                       what, Double(bytes) / 1e9, Double(device.maxBufferLength) / 1e9))
+    }
 
     func makeBuffer(length: Int) -> MTLBuffer {
         device.makeBuffer(length: max(length, 16), options: .storageModeShared)!

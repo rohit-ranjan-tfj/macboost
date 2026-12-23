@@ -61,12 +61,17 @@ Accuracy is unaffected.
   - `bin_mode="segment_quantile"` with `segment=`, or
     `macboost.segment_quantile_codes(X, segment, levels)`: each value becomes its
     quantile level within its own segment (per-group quintiles and the like).
+  - Large inputs are binned a slice (1 GiB) at a time, so the GPU holds the bins and
+    one slice of the input rather than the bins and all of it.
 - `fit(dataset, init_model=model)`: continue training on a Dataset, not only on raw `X`.
 - `metric="corr"` / `"spearman"`, optionally averaged over segments (`eval_segment=`), and
   `macboost.segment_scores(...)`.
 - `macboost.fit_many(estimators, X, y)`: fits several models concurrently on one
   shared binned dataset; `y` may be a list with one target per estimator.
 - Validation scoring overlaps the next trees' GPU work (same results, less waiting).
+- GPU work that fails (out of memory on a very large matrix, say) raises `MacBoostError`
+  from `Dataset(...)` or `fit`, instead of a model built from the failed work (its trees
+  had no splits). A fit whose trees never split on labels that vary warns.
 
 ## Speed
 

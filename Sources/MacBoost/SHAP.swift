@@ -158,8 +158,7 @@ extension MacBooster {
                                 dataBins: UInt32(trainedNumBins - 1)),
                             grid: MTLSize(width: count, height: numPaths, depth: 1),
                             threadgroup: MTLSize(width: 64, height: 4, depth: 1))
-            cb.commit()
-            cb.waitUntilCompleted()
+            guard (try? engine.run(cb)) != nil else { return nil }   // the CPU path takes over
             offset += count
         }
 

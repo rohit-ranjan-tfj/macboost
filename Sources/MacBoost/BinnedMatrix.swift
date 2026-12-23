@@ -126,7 +126,7 @@ extension MacBooster {
     /// edges with the exact-bin check, or levels; then the automatic 16-bin
     /// compaction. Returns the edges and the bin count chosen. `rowList`:
     /// the edges come from these rows only.
-    func computeRawEdges(view X: MatrixView, xBuf: MTLBuffer, numBins: Int,
+    func computeRawEdges(view X: MatrixView, numBins: Int,
                   categorical: Set<Int>, mode: BinMode,
                   rowList: [UInt32]? = nil) throws -> ([Float], Int) {
         let rows = rowList?.count ?? X.rows, cols = X.cols
@@ -172,6 +172,7 @@ extension MacBooster {
             if tops.contains(where: { !$0.isNaN }) {
                 let flags = engine.makeBuffer(length: cols)
                 memset(flags.contents(), 0, cols)
+                let xBuf = engine.borrowOrCopy(X.base, length: X.rows * cols * 4).buffer
                 let cb = engine.queue.makeCommandBuffer()!
                 engine.dispatch(cb, "check_exact_bins",
                                 buffers: [xBuf, engine.makeBuffer(e), engine.makeBuffer(tops), flags,
@@ -183,8 +184,7 @@ extension MacBooster {
                                                   useRows: rowList == nil ? 0 : 1),
                                 grid: MTLSize(width: rows, height: cols, depth: 1),
                                 threadgroup: MTLSize(width: 256, height: 1, depth: 1))
-                cb.commit()
-                cb.waitUntilCompleted()
+                try engine.run(cb)
                 let fl = flags.contents().bindMemory(to: UInt8.self, capacity: cols)
                 let numEdges = nBins - 2
                 let step = max(1, rows / 200_000)
@@ -230,30 +230,41 @@ extension MacBooster {
             throw MacBoostError.invalidInput("reference has \(r.cols) features, X has \(cols)")
         }
         let categorical = reference?.categorical ?? params.categoricalFeatures
+        let numTiles = (cols + 7) / 8
+        try engine.checkBufferLength(rows * numTiles * 8, "the binned matrix")
         try validateCategoricals(X, rows: rows, cols: cols)
-        let xBuf = engine.borrowOrCopy(X.base, length: rows * cols * 4)
         let (edges, nBins) = try reference.map { ($0.edges, $0.numBins) }
-            ?? computeRawEdges(view: X, xBuf: xBuf, numBins: params.numBins,
+            ?? computeRawEdges(view: X, numBins: params.numBins,
                         categorical: categorical, mode: mode,
                         rowList: edgeRowList(edgeRows, rows: rows))
         var featFlags = [UInt8](repeating: 0, count: cols)
         for f in categorical { featFlags[f] = 1 }
-        let numTiles = (cols + 7) / 8
         let bins = engine.makeBuffer(length: rows * numTiles * 8)
-        let cb = engine.queue.makeCommandBuffer()!
-        engine.dispatch(cb, "bin_data",
-                        buffers: [xBuf, engine.makeBuffer(edges), bins, engine.makeBuffer(featFlags)],
-                        params: BinParams(numSamples: UInt32(rows), numFeatures: UInt32(cols),
-                                          numBins: UInt32(nBins), rowStride: UInt32(X.rowStride),
-                                          colStride: UInt32(X.colStride)),
-                        grid: MTLSize(width: rows, height: cols, depth: 1),
-                        threadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        cb.commit()
-        cb.waitUntilCompleted()
+        try binFloats(X, edges: edges, numBins: nBins, featFlags: engine.makeBuffer(featFlags), into: bins)
         return BinnedMatrix(rows: rows, cols: cols, numBins: nBins,
                             requestedBins: reference?.requestedBins ?? params.numBins,
                             categorical: categorical, edges: edges, bins: bins,
                             featureNames: reference?.featureNames)
+    }
+
+    /// bin_data over all of `X` into `bins` (the tiled layout), a slice of the
+    /// input at a time.
+    func binFloats(_ X: MatrixView, edges: [Float], numBins: Int, featFlags: MTLBuffer,
+                   into bins: MTLBuffer) throws {
+        let edgesBuf = engine.makeBuffer(edges)
+        try engine.forEachSlice(X.base, valueBytes: 4, rows: X.rows, cols: X.cols,
+                                rowStride: X.rowStride, colStride: X.colStride) { xBuf, offset, r, c in
+            let cb = engine.queue.makeCommandBuffer()!
+            engine.dispatch(cb, "bin_data", buffers: [xBuf, edgesBuf, bins, featFlags],
+                            params: BinParams(numSamples: UInt32(X.rows), numFeatures: UInt32(X.cols),
+                                              numBins: UInt32(numBins), rowStride: UInt32(X.rowStride),
+                                              colStride: UInt32(X.colStride),
+                                              row0: UInt32(r.lowerBound), feat0: UInt32(c.lowerBound)),
+                            grid: MTLSize(width: r.count, height: c.count, depth: 1),
+                            threadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                            offsets: [offset, 0, 0, 0])
+            try engine.run(cb)
+        }
     }
 
     /// Bin 8-bit integer codes (uint8, or int8 when `signed`) without
@@ -272,6 +283,8 @@ extension MacBooster {
             throw MacBoostError.invalidInput("reference has \(r.cols) features, X has \(cols)")
         }
         let categorical = reference?.categorical ?? params.categoricalFeatures
+        let numTiles = (cols + 7) / 8
+        try engine.checkBufferLength(rows * numTiles * 8, "the binned matrix")
         let rowStride = rowMajor ? cols : 1, colStride = rowMajor ? 1 : rows
         let p = codes.assumingMemoryBound(to: UInt8.self)
         @inline(__always) func value(_ byte: Int) -> Float {
@@ -370,18 +383,20 @@ extension MacBooster {
                 lut[f * 256 + b] = UInt8(bin)
             }
         }
-        let xBuf = engine.borrowOrCopy(codes, length: rows * cols)
-        let numTiles = (cols + 7) / 8
         let bins = engine.makeBuffer(length: rows * numTiles * 8)
-        let cb = engine.queue.makeCommandBuffer()!
-        engine.dispatch(cb, "bin_codes",
-                        buffers: [xBuf, engine.makeBuffer(lut), bins],
-                        params: CodeBinParams(numSamples: UInt32(rows), numFeatures: UInt32(cols),
-                                              rowStride: UInt32(rowStride), colStride: UInt32(colStride)),
-                        grid: MTLSize(width: rows, height: cols, depth: 1),
-                        threadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        cb.commit()
-        cb.waitUntilCompleted()
+        let lutBuf = engine.makeBuffer(lut)
+        try engine.forEachSlice(codes, valueBytes: 1, rows: rows, cols: cols,
+                                rowStride: rowStride, colStride: colStride) { xBuf, offset, r, c in
+            let cb = engine.queue.makeCommandBuffer()!
+            engine.dispatch(cb, "bin_codes", buffers: [xBuf, lutBuf, bins],
+                            params: CodeBinParams(numSamples: UInt32(rows), numFeatures: UInt32(cols),
+                                                  rowStride: UInt32(rowStride), colStride: UInt32(colStride),
+                                                  row0: UInt32(r.lowerBound), feat0: UInt32(c.lowerBound)),
+                            grid: MTLSize(width: r.count, height: c.count, depth: 1),
+                            threadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                            offsets: [offset, 0, 0])
+            try engine.run(cb)
+        }
         return BinnedMatrix(rows: rows, cols: cols, numBins: nBins,
                             requestedBins: reference?.requestedBins ?? params.numBins,
                             categorical: categorical, edges: edges, bins: bins,
@@ -402,8 +417,7 @@ extension MacBooster {
                                              numTiles: UInt32(numTiles)),
                         grid: MTLSize(width: idx.count, height: numTiles, depth: 1),
                         threadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        cb.commit()
-        cb.waitUntilCompleted()
+        try engine.run(cb)
         return BinnedMatrix(rows: idx.count, cols: m.cols, numBins: m.numBins,
                             requestedBins: m.requestedBins,
                             categorical: m.categorical, edges: m.edges, bins: out,
@@ -512,6 +526,7 @@ extension MacBooster {
         let keptTiles = kept == cols && cols == a.cols ? tiles : kept / 8
         let keptBytes = keptTiles * rows * 8
         let page = Int(getpagesize())
+        try engine.checkBufferLength(rows * tiles * 8, "the binned matrix")
         let (bins, shared) = engine.makeBuffer(sharing: a.bins, sharedBytes: keptBytes / page * page,
                                                length: rows * tiles * 8)
         if keptBytes > shared {
@@ -528,8 +543,7 @@ extension MacBooster {
                                                flags: (idx == nil ? 0 : 1) | (lut.isEmpty ? 0 : 2)),
                             grid: MTLSize(width: rows, height: tiles - keptTiles, depth: 1),
                             threadgroup: MTLSize(width: 256, height: 1, depth: 1))
-            cb.commit()
-            cb.waitUntilCompleted()
+            try engine.run(cb)
         }
         var names: [String]?
         if a.featureNames != nil && b?.featureNames != nil || b == nil && a.featureNames != nil {
@@ -575,22 +589,63 @@ extension MacBooster {
 struct TakeParams {
     var srcRows: UInt32; var dstRows: UInt32; var dstCols: UInt32; var firstTile: UInt32; var flags: UInt32
 }
-struct CodeBinParams { var numSamples: UInt32; var numFeatures: UInt32; var rowStride: UInt32; var colStride: UInt32 }
+struct CodeBinParams {
+    var numSamples: UInt32; var numFeatures: UInt32; var rowStride: UInt32; var colStride: UInt32
+    var row0: UInt32; var feat0: UInt32
+}
 struct GatherParams { var srcRows: UInt32; var dstRows: UInt32; var numTiles: UInt32 }
 
 extension MetalEngine {
-    /// The caller's memory as a buffer without copying when it is
-    /// page-aligned (large numpy arrays are); a copy otherwise. Read-only use,
+    /// `length` bytes of the caller's memory from byte `offset` on: a buffer,
+    /// and where the first of those bytes is in it. Nothing is copied when
+    /// the memory is page-aligned (large numpy arrays are): the buffer is then
+    /// the whole pages around the range. A copy otherwise. Read-only use,
     /// valid while the caller's memory is.
-    func borrowOrCopy(_ p: UnsafeRawPointer, length: Int) -> MTLBuffer {
+    func borrowOrCopy(_ p: UnsafeRawPointer, offset: Int = 0,
+                      length: Int) -> (buffer: MTLBuffer, offset: Int) {
         let page = Int(getpagesize())
+        let first = offset / page * page
         if ProcessInfo.processInfo.environment["MACBOOST_ZERO_COPY"] != "0",
            Int(bitPattern: p) % page == 0, length >= page,
-           let b = device.makeBuffer(bytesNoCopy: UnsafeMutableRawPointer(mutating: p),
-                                     length: (length + page - 1) / page * page,
+           let b = device.makeBuffer(bytesNoCopy: UnsafeMutableRawPointer(mutating: p + first),
+                                     length: (offset + length - first + page - 1) / page * page,
                                      options: .storageModeShared, deallocator: nil) {
-            return b
+            return (b, offset - first)
         }
-        return makeBuffer(bytes: p, length: length)
+        return (makeBuffer(bytes: p + offset, length: length), 0)
+    }
+
+    /// Input bytes one binning dispatch reads. A command buffer needs every
+    /// buffer it touches resident at once, so binning a matrix in one dispatch
+    /// needs input + bins inside the GPU's working set, and fails beyond it;
+    /// slice by slice it needs the bins and one slice.
+    /// MACBOOST_BIN_SLICE_BYTES sets it (the tests use small slices).
+    var binSliceBytes: Int {
+        ProcessInfo.processInfo.environment["MACBOOST_BIN_SLICE_BYTES"].flatMap { Int($0) } ?? 1 << 30
+    }
+
+    /// Run `body` over a rows x cols matrix of `valueBytes`-byte values at
+    /// `base` (strides in values), a slice of at most binSliceBytes at a
+    /// time: whole rows of a row-major matrix, whole features of a
+    /// feature-major one. `body` gets the slice as a buffer, the byte offset
+    /// of its first value, and the rows and features it holds.
+    func forEachSlice(_ base: UnsafeRawPointer, valueBytes: Int, rows: Int, cols: Int,
+                      rowStride: Int, colStride: Int,
+                      _ body: (MTLBuffer, Int, Range<Int>, Range<Int>) throws -> Void) throws {
+        let byRows = rowStride >= colStride
+        let count = byRows ? rows : cols                 // the axis the slices cut
+        let stride = byRows ? rowStride : colStride      // values from one row (feature) to the next
+        let within = byRows ? (cols - 1) * colStride : (rows - 1) * rowStride   // its last value, from its first
+        let step = max(1, binSliceBytes / valueBytes / stride)
+        var i0 = 0
+        while i0 < count {
+            let i1 = min(count, i0 + step)
+            try autoreleasepool {                        // the slice's buffer goes before the next is made
+                let (buf, offset) = borrowOrCopy(base, offset: i0 * stride * valueBytes,
+                                                 length: ((i1 - i0 - 1) * stride + within + 1) * valueBytes)
+                try body(buf, offset, byRows ? i0..<i1 : 0..<rows, byRows ? 0..<cols : i0..<i1)
+            }
+            i0 = i1
+        }
     }
 }
