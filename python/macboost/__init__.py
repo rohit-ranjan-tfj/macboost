@@ -216,7 +216,8 @@ class Dataset:
 
     @property
     def nbytes(self):
-        """Bytes of the binned matrix: one per value, columns padded to a multiple of 8."""
+        """Bytes of the binned matrix: per row, 8 for every 16 columns stored at 4 bits
+        and 8 for every 8 stored at 8 bits (see `info`)."""
         return self._handle.nbytes
 
     @property
@@ -234,15 +235,16 @@ class Dataset:
 
     @property
     def info(self):
-        """How this Dataset is binned and how a fit will read it (a new dict each time):
+        """How this Dataset is binned and stored, which is how a fit reads it (a new
+        dict each time):
 
         rows, cols, max_bin (asked for), num_bins (in use);
         compacted: every column fitted in 16 bins, so num_bins is 16;
         bins_per_column: values each column can tell apart (the missing bin not counted);
-        lanes: "4-bit" (histograms read 16 columns per 8-byte word: the fast path),
-          "mixed" (num_bins > 16: the columns with at most 15 bins are read at 4 bits,
+        lanes: "4-bit" (16 columns per 8-byte word: half the memory and the fast path),
+          "mixed" (num_bins > 16: the columns with at most 15 bins are stored at 4 bits,
           the others at 8) or "8-bit";
-        columns_4bit, columns_8bit: how many columns are read each way;
+        columns_4bit, columns_8bit: how many columns are stored each way;
         nbytes, shared_nbytes: size of the binned matrix, and how much of it is the
           memory of the Dataset it was built from (not a copy)."""
         lanes, four = _core.dataset_lanes(self._handle)
@@ -304,9 +306,11 @@ class Dataset:
         Dataset's.
 
         A fit on the result equals a fit on a Dataset binned from the concatenated
-        matrix. The first Dataset's memory is shared, not copied, as long as the result
-        keeps its bin count (`num_bins`: 16 when every column has at most 15 distinct
-        values, else max_bin); the other Datasets' columns are copied in behind it."""
+        matrix. The first Dataset's memory is shared, not copied, where the result
+        stores its columns as the first does: the same bin count (`num_bins`: 16 when
+        every column has at most 15 distinct values, else max_bin) and lanes, and with
+        mixed lanes its 4-bit columns. `shared_nbytes` says how much; the rest is
+        copied in behind it."""
         datasets = list(datasets)
         if not datasets:
             raise ValueError("hstack needs at least one Dataset")
@@ -326,7 +330,8 @@ class Dataset:
     def add_columns(self, X, *, categorical_features=None, feature_names=None):
         """A new Dataset: this one with the columns of X behind it. X is binned the way
         this Dataset was (max_bin, bin_mode, missing_code) and joined with `hstack`, so
-        this Dataset's memory is shared, not copied, and stays usable on its own.
+        this Dataset's memory is shared where `hstack` shares it, and it stays usable
+        on its own.
         categorical_features indexes the columns of X."""
         extra = Dataset(X, max_bin=self._handle.max_bin, bin_mode=self._bin_mode,
                         segment=self.segment if self._bin_mode == "segment_quantile" else None,

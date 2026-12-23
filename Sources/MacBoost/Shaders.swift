@@ -7,6 +7,7 @@
 //    of one sample; the histogram kernel builds 4 feature histograms per
 //    threadgroup pass so the per-sample order/gradient reads are amortised
 //    over 4 features instead of re-read per feature.
+//    Fork: 8 features per 8-byte word, or 16 at 4 bits; see bin_at below.
 //  - Bin layout: bins 0..numBins-2 hold data (quantile bins for numeric
 //    features, category ids for categorical ones); the LAST bin
 //    (numBins - 1) is reserved for missing values (NaN).
@@ -52,6 +53,26 @@ inline void acc_add(device atomic_uint *w, uint v) {
     if (v != 0u) atomic_fetch_add_explicit(w, v, memory_order_relaxed);
 }
 
+// A binned matrix is tiles of 8 bytes per row, tile-major. A tile holds 8
+// features at 8 bits or, when their bins fit, 16 features at 4 bits (see
+// BinLayout on the host). featPos[f] says where feature f is:
+//   bits 13..: tile     bits 9..12: lane     bit 8: a 4-bit lane
+//   bits 0..7: what a 4-bit code of 14 or 15 gains to become its bin
+// With more than 16 bins a 4-bit lane holds a narrow feature, whose rows are
+// only ever in bins 0..13, the top data bin (stored as 14) and the missing
+// bin (stored as 15). With at most 16 bins the code is the bin.
+inline uint lane_code(uint b, uint numBins) {
+    return (b >= 14u && numBins > 16u) ? b + 16u - numBins : b;
+}
+inline uint bin_at(device const uchar *bins, uint pos, uint i, uint numSamples) {
+    device const uchar *t = bins + ((ulong)(pos >> 13) * numSamples + i) * 8u;
+    uint lane = (pos >> 9) & 15u;
+    if ((pos & 256u) == 0u) return t[lane];
+    uint c = (t[lane >> 1] >> ((lane & 1u) * 4u)) & 15u;
+    return c < 14u ? c : c + (pos & 255u);
+}
+
+// The same matrix with every feature at 8 bits, in order: shadow_bins only.
 inline ulong bin_index(uint f, uint i, uint numSamples) {
     return (ulong)(f >> 3) * numSamples * TILE_F + (ulong)i * TILE_F + (f & 7u);
 }
@@ -60,62 +81,97 @@ struct BinParams {
     uint numSamples; uint numFeatures; uint numBins;
     uint rowStride; uint colStride;
     uint useRows;        // check_exact_bins: read rows through a row list
-    uint row0; uint feat0;   // bin_data: the grid's first row and feature
+    // bin_data: the slice of the matrix this dispatch reads (X is bound at its
+    // first value), and the layout of the bins it writes.
+    uint row0; uint feat0; uint sliceFeatures;
+    uint tile0;          // the grid's first tile
+    uint stride;         // featMap entries per tile
+    uint wideStart;      // tiles below it hold 16 features at 4 bits
 };
 
-// One thread per (sample, feature). Numeric features binary-search the
-// quantile edges; categorical features map the (validated) category id
-// straight to a bin; NaN goes to the reserved missing bin.
-// The grid covers a slice of the matrix, rows from row0 and features from
-// feat0, and X is bound at the slice's first value: a large matrix is binned
+// One thread per (row, tile) bins the tile's features and stores its 8
+// bytes. Numeric features binary-search the quantile edges; categorical
+// features map the (validated) category id straight to a bin; NaN goes to
+// the reserved missing bin.
+// A dispatch reads a slice of the matrix, rows from row0 or features from
+// feat0, with X bound at the slice's first value: a large matrix is binned
 // slice by slice, so that the whole input is never resident beside the bins.
+// Its grid is the slice's rows by the tiles holding the slice's features. A
+// thread adds those features to the tile's word (the bins start as zeros),
+// so feature slices that share a tile can follow one another.
 kernel void bin_data(
-    device const float *X         [[buffer(0)]],   // feature-major raw values
+    device const float *X         [[buffer(0)]],
     device const float *edges     [[buffer(1)]],   // f * (numBins-2) upper edges
-    device uchar       *bins      [[buffer(2)]],   // tiled layout (see header)
+    device uint2       *bins      [[buffer(2)]],
     device const uchar *featFlags [[buffer(3)]],   // 1 = categorical
-    constant BinParams &p         [[buffer(4)]],
+    device const uint  *featMap   [[buffer(4)]],   // tile * stride + lane -> feature
+    constant BinParams &p         [[buffer(5)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    uint i = p.row0 + gid.x, f = p.feat0 + gid.y;
-    if (i >= p.numSamples || f >= p.numFeatures) return;
+    uint i = p.row0 + gid.x, t = p.tile0 + gid.y;
+    if (i >= p.numSamples) return;
+    bool four = t < p.wideStart;
+    uint lanes = four ? 16u : TILE_F;
     uint dataBins = p.numBins - 1;
-    float v = X[(ulong)gid.x * p.rowStride + (ulong)gid.y * p.colStride];
-    uchar b;
-    if (isnan(v)) {
-        b = uchar(dataBins);                        // missing bin
-    } else if (featFlags[f] == 1) {
-        b = uchar(clamp(int(rint(v)), 0, int(dataBins) - 1));
-    } else {
-        device const float *e = edges + (ulong)f * (dataBins - 1);
-        uint lo = 0, hi = dataBins - 1;
-        while (lo < hi) {
-            uint mid = (lo + hi) >> 1;
-            if (v > e[mid]) lo = mid + 1; else hi = mid;
+    ulong at = (ulong)t * p.numSamples + i;
+    uint2 word = bins[at];
+    uint w[2] = {word.x, word.y};
+    for (uint lane = 0; lane < lanes; ++lane) {
+        uint f = featMap[t * p.stride + lane];
+        uint k = f - p.feat0;                       // unsigned: wraps for features before the slice
+        if (k >= p.sliceFeatures) continue;         // (and for an empty lane)
+        float v = X[(ulong)gid.x * p.rowStride + (ulong)k * p.colStride];
+        uint b;
+        if (isnan(v)) {
+            b = dataBins;                           // missing bin
+        } else if (featFlags[f] == 1) {
+            b = uint(clamp(int(rint(v)), 0, int(dataBins) - 1));
+        } else {
+            device const float *e = edges + (ulong)f * (dataBins - 1);
+            uint lo = 0, hi = dataBins - 1;
+            while (lo < hi) {
+                uint mid = (lo + hi) >> 1;
+                if (v > e[mid]) lo = mid + 1; else hi = mid;
+            }
+            b = lo;
         }
-        b = uchar(lo);
+        if (four) w[lane >> 3] |= (lane_code(b, p.numBins) & 15u) << (4u * (lane & 7u));
+        else      w[lane >> 2] |= b << (8u * (lane & 3u));
     }
-    bins[bin_index(f, i, p.numSamples)] = b;
+    bins[at] = uint2(w[0], w[1]);
 }
 
 // Exact-bin check (fork): for features binned one value per bin from a
 // subsample (tops[f] = largest sampled value, NaN otherwise), flag any row
 // whose value is not exactly its bin's value (a level the sample missed).
 // 8-bit integer codes -> bins through a per-feature 256-entry table (fork).
-// A slice of the matrix per dispatch, as in bin_data.
-struct CodeBinParams { uint numSamples; uint numFeatures; uint rowStride; uint colStride;
-                       uint row0; uint feat0; };
+// Slices, tiles and feature map as in bin_data.
+struct CodeBinParams { uint numSamples; uint numFeatures; uint numBins; uint rowStride; uint colStride;
+                       uint row0; uint feat0; uint sliceFeatures; uint tile0; uint stride; uint wideStart; };
 kernel void bin_codes(
-    device const uchar *X    [[buffer(0)]],
-    device const uchar *lut  [[buffer(1)]],   // f * 256 + code
-    device uchar       *bins [[buffer(2)]],
-    constant CodeBinParams &p [[buffer(3)]],
+    device const uchar *X       [[buffer(0)]],
+    device const uchar *lut     [[buffer(1)]],   // f * 256 + code
+    device uint2       *bins    [[buffer(2)]],
+    device const uint  *featMap [[buffer(3)]],
+    constant CodeBinParams &p   [[buffer(4)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    uint i = p.row0 + gid.x, f = p.feat0 + gid.y;
-    if (i >= p.numSamples || f >= p.numFeatures) return;
-    uchar c = X[(ulong)gid.x * p.rowStride + (ulong)gid.y * p.colStride];
-    bins[bin_index(f, i, p.numSamples)] = lut[f * 256 + c];
+    uint i = p.row0 + gid.x, t = p.tile0 + gid.y;
+    if (i >= p.numSamples) return;
+    bool four = t < p.wideStart;
+    uint lanes = four ? 16u : TILE_F;
+    ulong at = (ulong)t * p.numSamples + i;
+    uint2 word = bins[at];
+    uint w[2] = {word.x, word.y};
+    for (uint lane = 0; lane < lanes; ++lane) {
+        uint f = featMap[t * p.stride + lane];
+        uint k = f - p.feat0;
+        if (k >= p.sliceFeatures) continue;
+        uint b = lut[f * 256u + X[(ulong)gid.x * p.rowStride + (ulong)k * p.colStride]];
+        if (four) w[lane >> 3] |= (lane_code(b, p.numBins) & 15u) << (4u * (lane & 7u));
+        else      w[lane >> 2] |= b << (8u * (lane & 3u));
+    }
+    bins[at] = uint2(w[0], w[1]);
 }
 
 // Row subset of a tiled bin matrix: one 8-byte tile word per (row, tile).
@@ -132,35 +188,43 @@ kernel void gather_rows(
     dst[(ulong)t * p.dstRows + j] = src[(ulong)t * p.srcRows + idx[j]];
 }
 
-// Columns (and optionally rows) of one or two tiled bin matrices, written as
+// Columns (and optionally rows) of one or two binned matrices, written as
 // tiles firstTile.. of a new one. colMap gives each destination feature its
 // source column (bit 31: from srcB); lut, when used, relabels its bins (a
-// change of bin count). Lanes past the last feature are zero.
-struct TakeParams { uint srcRows; uint dstRows; uint dstCols; uint firstTile; uint flags; };
+// change of bin count). The sources are read through their own layouts
+// (posA, posB) and the tiles written in the destination's (featMap, stride,
+// wideStart, numBins). Lanes past the last feature are zero.
+struct TakeParams { uint srcRows; uint dstRows; uint firstTile; uint flags;
+                    uint stride; uint wideStart; uint numBins; };
 kernel void take_columns(
-    device const uchar *srcA   [[buffer(0)]],
-    device const uchar *srcB   [[buffer(1)]],
-    device uchar       *dst    [[buffer(2)]],
-    device const uint  *colMap [[buffer(3)]],
-    device const uint  *rowIdx [[buffer(4)]],   // flags bit 0: gather these rows
-    device const uchar *lut    [[buffer(5)]],   // flags bit 1: 256 entries per destination feature
-    constant TakeParams &p     [[buffer(6)]],
+    device const uchar *srcA    [[buffer(0)]],
+    device const uchar *srcB    [[buffer(1)]],
+    device uint2       *dst     [[buffer(2)]],
+    device const uint  *colMap  [[buffer(3)]],
+    device const uint  *rowIdx  [[buffer(4)]],   // flags bit 0: gather these rows
+    device const uchar *lut     [[buffer(5)]],   // flags bit 1: 256 entries per destination feature
+    device const uint  *posA    [[buffer(6)]],
+    device const uint  *posB    [[buffer(7)]],
+    device const uint  *featMap [[buffer(8)]],
+    constant TakeParams &p      [[buffer(9)]],
     uint2 gid [[thread_position_in_grid]])
 {
     uint i = gid.x, t = p.firstTile + gid.y;
-    if (i >= p.dstRows || t * TILE_F >= p.dstCols) return;
+    if (i >= p.dstRows) return;
     uint r = (p.flags & 1u) ? rowIdx[i] : i;
-    device uchar *out = dst + (ulong)t * p.dstRows * TILE_F + (ulong)i * TILE_F;
-    for (uint lane = 0; lane < TILE_F; ++lane) {
-        uint f = t * TILE_F + lane;
-        uchar b = 0;
-        if (f < p.dstCols) {
-            uint m = colMap[f], c = m & 0x7FFFFFFFu;
-            b = (m >> 31) ? srcB[bin_index(c, r, p.srcRows)] : srcA[bin_index(c, r, p.srcRows)];
-            if (p.flags & 2u) b = lut[f * 256u + b];
-        }
-        out[lane] = b;
+    bool four = t < p.wideStart;
+    uint lanes = four ? 16u : TILE_F;
+    uint w[2] = {0u, 0u};
+    for (uint lane = 0; lane < lanes; ++lane) {
+        uint f = featMap[t * p.stride + lane];
+        if (f == 0xFFFFFFFFu) continue;
+        uint m = colMap[f], c = m & 0x7FFFFFFFu;
+        uint b = (m >> 31) ? bin_at(srcB, posB[c], r, p.srcRows) : bin_at(srcA, posA[c], r, p.srcRows);
+        if (p.flags & 2u) b = lut[f * 256u + b];
+        if (four) w[lane >> 3] |= (lane_code(b, p.numBins) & 15u) << (4u * (lane & 7u));
+        else      w[lane >> 2] |= b << (8u * (lane & 3u));
     }
+    dst[(ulong)t * p.dstRows + i] = uint2(w[0], w[1]);
 }
 
 kernel void check_exact_bins(
@@ -578,13 +642,13 @@ struct HistParams {
 // accumulates 4 feature histograms in threadgroup memory with native
 // integer atomics. Flush dequantises into the float device histograms.
 // MODE 1 (fork): every bin index fits in 4 bits (numBins <= 16), and the
-// histogram reads a packed copy, 16 features per 8-byte row word, tile
-// entries `tile | laneMask << 16`. The threadgroup table shrinks from
-// 8 x 256 to 16 x 16 entries.
-// MODE 2 (fork): numBins > 16 with both kinds in one packed copy. Tiles
+// matrix holds 16 features per 8-byte row word, tile entries
+// `tile | laneMask << 16`. The threadgroup table shrinks from 8 x 256 to
+// 16 x 16 entries.
+// MODE 2 (fork): numBins > 16 with both kinds in one matrix. Tiles
 // below p.wideStart hold 16 narrow features, 4 bits each; the rest hold 8
 // features, 8 bits each. A narrow feature uses bins 0..13 plus the top data
-// bin and the missing bin, packed as 14 and 15 (compact_bins_mixed), and
+// bin and the missing bin, stored as 14 and 15 (lane_code), and
 // written back to numBins - 2 and numBins - 1 here. Its other bins are never
 // written and stay zero, which is what the 8-bit path writes there.
 // BIN4: the tile holds 16 features of 4 bits. A compile-time constant, so the
@@ -774,60 +838,20 @@ kernel void build_histograms_mixed_precise(BUILD_HIST_ARGS)
                                          nodeSlot, acc, tileList, featMap, p, tg, tid, lg, lh, lc);
 }
 
-struct CompactParams { uint numSamples; uint numFeatures; uint numBins; uint wideStart; };
+struct CompactParams { uint numSamples; uint stride; uint wideStart; };
 
-// Column sampling: copy this tree's selected features into a dense tiled
-// matrix (same layout as the binned input), so build_histograms reads
-// ceil(selected / 8) tiles per row instead of every tile holding a selected
-// feature. Rows in a node are scattered, so each tile read is a cache-line
-// fetch: fewer tiles = proportionally fewer fetches. featMap maps compact
-// slot -> source feature (>= numFeatures = padding, written as bin 0).
-kernel void compact_bins(
+// Column sampling: copy this tree's selected features into a dense matrix of
+// their own, so build_histograms reads ceil(selected / 16) (or / 8) tiles per
+// row instead of every tile holding a selected feature. Rows in a node are
+// scattered, so each tile read is a cache-line fetch: fewer tiles =
+// proportionally fewer fetches. lanePos gives each lane of the copy
+// (tile * stride + lane) the featPos of the feature it holds, 0xFFFFFFFF for
+// an empty lane (zero). A feature keeps its width: tiles below p.wideStart
+// take 4-bit lanes, the rest 8-bit ones, and the stored value moves as it is.
+kernel void compact_lanes(
     device const uchar *src     [[buffer(0)]],
     device uint2       *dst     [[buffer(1)]],
-    device const uint  *featMap [[buffer(2)]],
-    constant CompactParams &p   [[buffer(3)]],
-    uint2 gid [[thread_position_in_grid]])
-{
-    uint i = gid.x, ct = gid.y;
-    if (i >= p.numSamples) return;
-    uint w[2] = {0u, 0u};
-    for (uint lane = 0; lane < TILE_F; ++lane) {
-        uint f = featMap[ct * TILE_F + lane];
-        uint b = f < p.numFeatures ? uint(src[bin_index(f, i, p.numSamples)]) : 0u;
-        w[lane >> 2] |= b << (8u * (lane & 3u));
-    }
-    dst[(ulong)ct * p.numSamples + i] = uint2(w[0], w[1]);
-}
-
-// BIN4 packing (fork): 16 features per 8-byte row word, 4 bits each, from
-// the 8-bit tiled matrix. With an identity featMap it packs the whole
-// matrix (once per fit); with a per-tree map it is the compact copy.
-kernel void compact_bins4(
-    device const uchar *src     [[buffer(0)]],
-    device uint2       *dst     [[buffer(1)]],
-    device const uint  *featMap [[buffer(2)]],
-    constant CompactParams &p   [[buffer(3)]],
-    uint2 gid [[thread_position_in_grid]])
-{
-    uint i = gid.x, ct = gid.y;
-    if (i >= p.numSamples) return;
-    uint w[2] = {0u, 0u};
-    for (uint lane = 0; lane < 16u; ++lane) {
-        uint f = featMap[ct * 16u + lane];
-        uint b = f < p.numFeatures ? uint(src[bin_index(f, i, p.numSamples)]) : 0u;
-        w[lane >> 3] |= (b & 0xFu) << (4u * (lane & 7u));
-    }
-    dst[(ulong)ct * p.numSamples + i] = uint2(w[0], w[1]);
-}
-
-// Mixed lanes (fork): tiles below p.wideStart pack 16 narrow features at 4
-// bits (bins 0..13 as they are, the top data bin as 14, the missing bin as
-// 15), the rest 8 features at 8 bits. featMap holds 16 entries per tile.
-kernel void compact_bins_mixed(
-    device const uchar *src     [[buffer(0)]],
-    device uint2       *dst     [[buffer(1)]],
-    device const uint  *featMap [[buffer(2)]],
+    device const uint  *lanePos [[buffer(2)]],
     constant CompactParams &p   [[buffer(3)]],
     uint2 gid [[thread_position_in_grid]])
 {
@@ -836,15 +860,17 @@ kernel void compact_bins_mixed(
     uint w[2] = {0u, 0u};
     if (ct < p.wideStart) {
         for (uint lane = 0; lane < 16u; ++lane) {
-            uint f = featMap[ct * 16u + lane];
-            uint b = f < p.numFeatures ? uint(src[bin_index(f, i, p.numSamples)]) : 0u;
-            if (b >= 14u) b = b + 16u - p.numBins;
-            w[lane >> 3] |= (b & 0xFu) << (4u * (lane & 7u));
+            uint q = lanePos[ct * p.stride + lane];
+            if (q == 0xFFFFFFFFu) continue;
+            uint from = (q >> 9) & 15u;
+            uint b = src[((ulong)(q >> 13) * p.numSamples + i) * 8u + (from >> 1)];
+            w[lane >> 3] |= ((b >> ((from & 1u) * 4u)) & 15u) << (4u * (lane & 7u));
         }
     } else {
         for (uint lane = 0; lane < TILE_F; ++lane) {
-            uint f = featMap[ct * 16u + lane];
-            uint b = f < p.numFeatures ? uint(src[bin_index(f, i, p.numSamples)]) : 0u;
+            uint q = lanePos[ct * p.stride + lane];
+            if (q == 0xFFFFFFFFu) continue;
+            uint b = src[((ulong)(q >> 13) * p.numSamples + i) * 8u + ((q >> 9) & 15u)];
             w[lane >> 2] |= b << (8u * (lane & 3u));
         }
     }
@@ -1471,13 +1497,15 @@ kernel void partition_count(
     device const uint  *mask      [[buffer(2)]],
     device uint        *groupLeft [[buffer(3)]],
     device const LWSpec *spec     [[buffer(4)]],
-    constant LWParams  &p         [[buffer(5)]],
+    device const uint  *featPos   [[buffer(5)]],
+    constant LWParams  &p         [[buffer(6)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
     if (!spec->active) return;
     uint g = tg.x;
     uint gStart = g * p.samplesPerGroup;
+    uint pos = featPos[spec->feature];
     threadgroup atomic_uint tot;
     if (tid == 0) atomic_store_explicit(&tot, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1486,7 +1514,7 @@ kernel void partition_count(
         uint cnt = 0;
         for (uint sIdx = gStart + tid; sIdx < gEnd; sIdx += TG_SIZE) {
             uint i = order[spec->segStart + sIdx];
-            uchar b = bins[bin_index(spec->feature, i, p.numSamples)];
+            uchar b = bin_at(bins, pos, i, p.numSamples);
             if (part_left(b, mask, spec, p.numBins)) ++cnt;
         }
         atomic_fetch_add_explicit(&tot, cnt, memory_order_relaxed);
@@ -1522,7 +1550,8 @@ kernel void partition_scatter(
     device const uint  *totals    [[buffer(4)]],
     device uint        *outOrder  [[buffer(5)]],
     device const LWSpec *spec     [[buffer(6)]],
-    constant LWParams  &p         [[buffer(7)]],
+    device const uint  *featPos   [[buffer(7)]],
+    constant LWParams  &p         [[buffer(8)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
@@ -1530,6 +1559,7 @@ kernel void partition_scatter(
     uint g = tg.x;
     uint gStart = g * p.samplesPerGroup;
     if (gStart >= spec->segCount) return;
+    uint pos = featPos[spec->feature];
     uint gEnd = min(gStart + p.samplesPerGroup, spec->segCount);
     uint n = gEnd - gStart;
     uint per = (n + TG_SIZE - 1) / TG_SIZE;
@@ -1539,7 +1569,7 @@ kernel void partition_scatter(
     uint myLeft = 0;
     for (uint sIdx = cStart; sIdx < cEnd; ++sIdx) {
         uint i = order[spec->segStart + sIdx];
-        uchar b = bins[bin_index(spec->feature, i, p.numSamples)];
+        uchar b = bin_at(bins, pos, i, p.numSamples);
         if (part_left(b, mask, spec, p.numBins)) ++myLeft;
     }
     threadgroup uint lefts[TG_SIZE];
@@ -1561,7 +1591,7 @@ kernel void partition_scatter(
     uint rpos = spec->segStart + leftTotal + (gStart - groupLeft[g]) + rbase[tid];
     for (uint sIdx = cStart; sIdx < cEnd; ++sIdx) {
         uint i = order[spec->segStart + sIdx];
-        uchar b = bins[bin_index(spec->feature, i, p.numSamples)];
+        uchar b = bin_at(bins, pos, i, p.numSamples);
         if (part_left(b, mask, spec, p.numBins)) outOrder[lpos++] = i;
         else                                     outOrder[rpos++] = i;
     }
@@ -1836,7 +1866,8 @@ kernel void leaf_step(
     device uint    *argsFind    [[buffer(21)]],
     device const uint *splitMask [[buffer(22)]],
     device uint    *argsFindCat [[buffer(23)]],
-    constant LWParams &p        [[buffer(24)]],
+    device const uint *featPos  [[buffer(24)]],
+    constant LWParams &p        [[buffer(25)]],
     uint tid [[thread_index_in_threadgroup]])
 {
     if (tid == 0) {
@@ -1963,9 +1994,10 @@ kernel void leaf_step(
     uint cStart = min(tid * per, n);
     uint cEnd = min((tid + 1) * per, n);
     uint myLeft = 0;
+    uint pos = featPos[spec->feature];
     for (uint sIdx = cStart; sIdx < cEnd; ++sIdx) {
         uint i = order[segStart + sIdx];
-        uchar b = bins[bin_index(spec->feature, i, p.numSamples)];
+        uchar b = bin_at(bins, pos, i, p.numSamples);
         if (part_left(b, mask8, spec, p.numBins)) ++myLeft;
     }
     threadgroup uint lefts[TG_SIZE];
@@ -1987,7 +2019,7 @@ kernel void leaf_step(
     uint rpos = segStart + totalLeft + rbase[tid];
     for (uint sIdx = cStart; sIdx < cEnd; ++sIdx) {
         uint i = order[segStart + sIdx];
-        uchar b = bins[bin_index(spec->feature, i, p.numSamples)];
+        uchar b = bin_at(bins, pos, i, p.numSamples);
         if (part_left(b, mask8, spec, p.numBins)) scratch[lpos++] = i;
         else                                      scratch[rpos++] = i;
     }
@@ -2156,7 +2188,8 @@ kernel void route_samples(
     device const uint      *catMask     [[buffer(7)]],
     device const uchar     *bins        [[buffer(8)]],
     device float           *preds       [[buffer(9)]],
-    constant RouteParams   &p           [[buffer(10)]],
+    device const uint      *featPos     [[buffer(10)]],
+    constant RouteParams   &p           [[buffer(11)]],
     uint s   [[thread_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
@@ -2187,7 +2220,7 @@ kernel void route_samples(
         if (sp.feature < 0) {                 // leaf: settle this sample now
             if (p.apply) preds[p.predOffset + i] += leafValues[pAbs];
         } else {
-            uchar b = bins[bin_index(uint(sp.feature), i, p.numSamples)];
+            uchar b = bin_at(bins, featPos[sp.feature], i, p.numSamples);
             uint child = 2 * pAbs + 1
                        + (goes_left(b, sp, p.numBins, catMask, pAbs) ? 0 : 1);
             if (p.terminal) {                 // children are final leaves
@@ -2629,7 +2662,8 @@ kernel void assign_leaves(
     device const NodeSplit *splits     [[buffer(1)]],
     device const uint      *catMask    [[buffer(2)]],
     device int             *leafIdx    [[buffer(3)]],
-    constant PredictParams &p          [[buffer(4)]],
+    device const uint      *featPos    [[buffer(4)]],
+    constant PredictParams &p          [[buffer(5)]],
     uint i [[thread_position_in_grid]])
 {
     if (i >= p.numSamples) return;
@@ -2637,7 +2671,7 @@ kernel void assign_leaves(
     for (uint d = 0; d < p.maxDepth; ++d) {
         NodeSplit s = splits[n];
         if (s.feature < 0) break;
-        uchar b = bins[bin_index(uint(s.feature), i, p.numSamples)];
+        uchar b = bin_at(bins, featPos[s.feature], i, p.numSamples);
         n = 2 * n + 1 + (goes_left(b, s, p.numBins, catMask, n) ? 0 : 1);
     }
     leafIdx[i] = int(n);
@@ -2652,7 +2686,8 @@ kernel void predict_tree_binned(
     device const NodeSplit *splits     [[buffer(2)]],
     device const float     *leafValues [[buffer(3)]],
     device const uint      *catMask    [[buffer(4)]],
-    constant PredictParams &p          [[buffer(5)]],
+    device const uint      *featPos    [[buffer(5)]],
+    constant PredictParams &p          [[buffer(6)]],
     uint i [[thread_position_in_grid]])
 {
     if (i >= p.numSamples) return;
@@ -2660,7 +2695,7 @@ kernel void predict_tree_binned(
     for (uint d = 0; d < p.maxDepth; ++d) {
         NodeSplit s = splits[n];
         if (s.feature < 0) break;
-        uchar b = bins[bin_index(uint(s.feature), i, p.numSamples)];
+        uchar b = bin_at(bins, featPos[s.feature], i, p.numSamples);
         n = 2 * n + 1 + (goes_left(b, s, p.numBins, catMask, n) ? 0 : 1);
     }
     preds[p.predOffset + i] += leafValues[n];

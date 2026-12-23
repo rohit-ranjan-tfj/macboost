@@ -352,8 +352,8 @@ public func macboost_dataset_edges(_ h: UnsafeMutableRawPointer?, _ out: UnsafeM
     e.withUnsafeBufferPointer { out.update(from: $0.baseAddress!, count: e.count) }
 }
 
-/// How a fit's histograms read the dataset: 0 = 8-bit lanes, 1 = 4-bit lanes,
-/// 2 = mixed. `fourBit` (cols bytes) gets 1 for each column read at 4 bits.
+/// The lanes the dataset is stored in, which a fit's histograms read: 0 = 8-bit,
+/// 1 = 4-bit, 2 = mixed. `fourBit` (cols bytes) gets 1 for each column stored at 4 bits.
 @_cdecl("macboost_dataset_lanes")
 public func macboost_dataset_lanes(_ h: UnsafeMutableRawPointer?,
                                    _ fourBit: UnsafeMutablePointer<UInt8>?) -> Int32 {

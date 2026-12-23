@@ -67,12 +67,13 @@ final class BinnedMatrixTests: XCTestCase {
         XCTAssertEqual(stacked.edges, whole.edges)
         assertSameTrees(try fit(stacked, y), try fit(whole, y), "hstack")
 
-        // Two whole tiles of `a` (16 columns) are its own pages, to a page boundary:
-        // a write through `a` shows in the stacked matrix. (A machine that cannot map
-        // the pages copies them instead; a hosted CI runner is allowed to.)
+        // The whole tile of `a` (16 columns at 4 bits, 8 bytes a row) is its own pages,
+        // to a page boundary: a write through `a` shows in the stacked matrix. (A machine
+        // that cannot map the pages copies them instead; a hosted CI runner is allowed to.)
+        XCTAssertEqual(stacked.byteCount, rows * 8 * ((cols + extra + 15) / 16))
         if stacked.sharedBytes > 0 || ProcessInfo.processInfo.environment["CI"] == nil {
             let page = Int(getpagesize())
-            XCTAssertEqual(stacked.sharedBytes, rows * 16 / page * page)
+            XCTAssertEqual(stacked.sharedBytes, rows * 8 * (cols / 16) / page * page)
             let mine = a.bins.contents().assumingMemoryBound(to: UInt8.self)
             let theirs = stacked.bins.contents().assumingMemoryBound(to: UInt8.self)
             let was = mine[5]
@@ -150,20 +151,111 @@ final class BinnedMatrixTests: XCTestCase {
             try b.fit(binned: m, labels: y)
             return b
         }
+        // The matrix is stored in those lanes: 4 tiles of narrow columns and 1 of wide ones.
+        XCTAssertEqual(m.byteCount, rows * 8 * 5)
         // Depth-wise with and without column sampling, and leaf-wise: the same splits,
         // leaves and gains as the 8-bit path, whose split search is one thread per feature.
+        // Under MACBOOST_BIN4=0 a fit reads an 8-bit copy of this matrix, and a matrix
+        // binned then is stored at 8 bits.
         for (fraction, leaves): (Float, Int?) in [(1.0, nil), (0.3, nil), (0.6, 20)] {
             let mixed = try fitBoth(fraction, leaves)
             setenv("MACBOOST_BIN4", "0", 1)
             defer { unsetenv("MACBOOST_BIN4") }
-            XCTAssertEqual(m.histLanes.lanes, .wide)
+            XCTAssertEqual(m.histLanes.lanes, .mixed)
+            XCTAssertEqual(MacBooster.layout(edges: m.edges, cols: cols, numBins: m.numBins,
+                                             categorical: m.categorical).lanes, .wide)
             assertSameTrees(mixed, try fitBoth(fraction, leaves),
                             "8-bit lanes, feature fraction \(fraction), leaves \(String(describing: leaves))")
+            if leaves != nil {
+                let eight = try binned(X, cols: cols)
+                XCTAssertEqual(eight.histLanes.lanes, .wide)
+                XCTAssertEqual(eight.byteCount, rows * cols)
+                let b = try MacBooster(params: mixed.params)
+                try b.fit(binned: eight, labels: y)
+                assertSameTrees(mixed, b, "a matrix stored at 8 bits")
+            }
         }
         // All narrow: 16 bins, every column at 4 bits.
         let narrow = try binned(Array(X[0..<(few * rows)]), cols: few)
         XCTAssertEqual(narrow.numBins, 16)
         XCTAssertEqual(narrow.histLanes.lanes, .packed)
+    }
+
+    /// Every bin of `m`, feature-major, read through its layout as the shaders read it.
+    func allBins(_ m: BinnedMatrix) -> [UInt8] {
+        let p = m.bins.contents().assumingMemoryBound(to: UInt8.self)
+        var out = [UInt8](repeating: 0, count: m.rows * m.cols)
+        for f in 0..<m.cols {
+            let pos = Int(m.layout.pos[f]), lane = pos >> 9 & 15
+            for i in 0..<m.rows {
+                let tile = ((pos >> 13) * m.rows + i) * 8
+                if pos & 256 == 0 {
+                    out[f * m.rows + i] = p[tile + lane]
+                } else {
+                    let code = Int(p[tile + lane / 2]) >> (lane % 2 * 4) & 15
+                    out[f * m.rows + i] = UInt8(code < 14 ? code : code + (pos & 255))
+                }
+            }
+        }
+        return out
+    }
+
+    /// A matrix is stored in 4-bit lanes where its bins allow it. Whatever made it
+    /// (floats, codes, a slice at a time, a reference, hstack, column and row
+    /// subsets), every bin is the one 8-bit storage holds.
+    func testPackedStorageHoldsTheSameBinsAsEightBit() throws {
+        let few = 37, cols = 43            // 3 tiles at 4 bits, the last part full, and 1 at 8
+        let X = makeData(few: few, continuous: cols - few, seed: 12)
+        let codes: [UInt8] = X.map { $0.isNaN ? 255 : UInt8(($0 + 3) * 30) }
+        var rowMajor = [Float](repeating: 0, count: rows * cols)
+        for f in 0..<cols { for i in 0..<rows { rowMajor[i * cols + f] = X[f * rows + i] } }
+        let tool = try MacBooster(params: BoosterParams())
+        let picked = [40, 3, 3, 17, 42, 36, 0] + Array(5..<30)
+        let someRows = Array(stride(from: rows - 1, to: 0, by: -7))
+        func build() throws -> [BinnedMatrix] {
+            let m = try binned(X, cols: cols)
+            let c = try codes.withUnsafeBytes {
+                try tool.makeBinned(codes: $0.baseAddress!, signed: false, rows: rows, cols: cols,
+                                    rowMajor: false, missingCode: 255)
+            }
+            let narrow = try tool.subset(m, rows: nil, cols: Array(0..<few))      // 16 bins
+            return [m, c, narrow,
+                    try rowMajor.withUnsafeBufferPointer {
+                        try tool.makeBinned(view: MatrixView(base: $0.baseAddress!, rows: rows,
+                                                             cols: cols, rowMajor: true))
+                    },
+                    try binned(X, cols: cols, reference: c),
+                    try tool.subset(m, rows: nil, cols: picked),
+                    try tool.subset(m, rows: someRows, cols: picked),
+                    try tool.subset(m, rows: someRows),
+                    try tool.hstack(narrow, tool.subset(m, rows: nil, cols: Array(few..<cols))),
+                    try tool.hstack(c, m)]
+        }
+        let packed = try build()
+        XCTAssertEqual(packed.map { $0.histLanes.lanes },
+                       [.mixed, .mixed, .packed, .mixed, .mixed, .mixed, .mixed, .mixed, .mixed, .mixed])
+        XCTAssertEqual(packed[0].byteCount, rows * 8 * 4)
+        // Floats binned into mixed lanes a slice at a time: the same bytes.
+        for slice in ["3000", "50000"] {
+            setenv("MACBOOST_BIN_SLICE_BYTES", slice, 1)
+            defer { unsetenv("MACBOOST_BIN_SLICE_BYTES") }
+            let sliced = try build()
+            for k in [0, 1, 3] {
+                XCTAssertEqual(memcmp(sliced[k].bins.contents(), packed[k].bins.contents(),
+                                      packed[k].byteCount), 0, "matrix \(k), slices of \(slice) bytes")
+            }
+        }
+        setenv("MACBOOST_BIN4", "0", 1)
+        defer { unsetenv("MACBOOST_BIN4") }
+        let eight = try build()
+        for (k, (p, e)) in zip(packed, eight).enumerated() {
+            XCTAssertEqual(e.histLanes.lanes, .wide)
+            XCTAssertEqual(e.byteCount, e.rows * ((e.cols + 7) / 8) * 8)
+            XCTAssertTrue(p.byteCount < e.byteCount, "matrix \(k) is smaller packed")
+            XCTAssertEqual(p.edges, e.edges)
+            XCTAssertTrue(allBins(p) == allBins(e), "matrix \(k)")
+        }
+        XCTAssertEqual(allBins(packed[0]), allBins(packed[3]), "row-major input")
     }
 
     /// Edges given back as an array, and edges computed from chosen rows.

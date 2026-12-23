@@ -346,7 +346,7 @@ def dataset_edges(ds: _DSHandle) -> np.ndarray:
 
 
 def dataset_lanes(ds: _DSHandle):
-    """(0 = 8-bit histogram lanes, 1 = 4-bit, 2 = mixed; per column: read at 4 bits)."""
+    """(0 = 8-bit lanes, 1 = 4-bit, 2 = mixed; per column: stored at 4 bits)."""
     _need("macboost_dataset_lanes", "Dataset.info")
     four = np.zeros(ds.cols, dtype=np.uint8)
     lanes = _lib.macboost_dataset_lanes(ds.ptr, four.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)))

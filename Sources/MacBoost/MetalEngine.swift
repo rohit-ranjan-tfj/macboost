@@ -38,7 +38,7 @@ final class MetalEngine {
         "bin_data", "bin_codes", "gather_rows", "take_columns", "compute_gradients", "compute_gradients_multiclass", "rank_order", "rank_chunk_sort", "rank_from_chunks", "rank_map_prefix", "rank_lambdas", "rank_group_factor", "rank_apply", "quantize_gradients", "iota",
         "check_exact_bins", "build_histograms", "build_histograms_precise", "build_histograms4",
         "build_histograms4_precise", "build_histograms_mixed", "build_histograms_mixed_precise",
-        "finalize_histograms", "compact_bins", "compact_bins4", "compact_bins_mixed", "subtract_histograms", "find_splits", "find_splits_simd",
+        "finalize_histograms", "compact_lanes", "subtract_histograms", "find_splits", "find_splits_simd",
         "init_tree", "decide_splits", "final_leaves", "find_splits_cat",
         "route_samples", "predict_tree_binned", "predict_forest", "gpu_treeshap", "copy_cover", "assign_leaves", "debug_bounds",
         "goss_grad_hist", "goss_threshold", "goss_select", "goss_finalize",

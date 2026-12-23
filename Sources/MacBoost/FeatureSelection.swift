@@ -106,25 +106,13 @@ extension MacBooster {
         // Bin the real features once; every round reuses these bytes.
         let nBins = params.numBins
         let categorical = params.categoricalFeatures
-        var featFlags = [UInt8](repeating: 0, count: cols)
-        for f in categorical { featFlags[f] = 1 }
         let edges = Binner.computeEdges(featureMajor: X, rows: rows, cols: cols,
                                         numBins: nBins, categorical: categorical)
-        let numTiles = (cols + 7) / 8
-        let binsBuf = engine.makeBuffer(length: rows * numTiles * 8)
-        do {
-            let cb = engine.queue.makeCommandBuffer()!
-            engine.dispatch(cb, "bin_data",
-                            buffers: [engine.makeBuffer(X), engine.makeBuffer(edges),
-                                      binsBuf, engine.makeBuffer(featFlags)],
-                            params: BinParams(numSamples: UInt32(rows),
-                                              numFeatures: UInt32(cols),
-                                              numBins: UInt32(nBins),
-                                              rowStride: 1,
-                                              colStride: UInt32(rows)),
-                            grid: MTLSize(width: rows, height: cols, depth: 1),
-                            threadgroup: MTLSize(width: 256, height: 1, depth: 1))
-            try engine.run(cb)
+        // Every feature at 8 bits: shadow_bins permutes whole bytes.
+        let binsBuf = try X.withUnsafeBufferPointer { xp in
+            try binFloats(MatrixView(base: xp.baseAddress!, rows: rows, cols: cols, rowMajor: false),
+                          edges: edges, layout: .wide(cols: cols, numBins: nBins),
+                          categorical: categorical)
         }
 
         // Double-width shadow matrix, refilled in place each round.
@@ -168,7 +156,9 @@ extension MacBooster {
 
                 let sb = try MacBooster(params: selParams, engine: engine)
                 try sb.fitImpl(X: nil, prebinned: nil,
-                               gpuBinned: GPUBinned(bins: bins2Buf, edges: edges2,
+                               gpuBinned: GPUBinned(bins: bins2Buf,
+                                                    layout: .wide(cols: cols2, numBins: nBins),
+                                                    edges: edges2,
                                                     categorical: categorical2,
                                                     numBins: nBins),
                                rows: rows, cols: cols2, labels: labels,

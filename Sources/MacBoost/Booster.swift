@@ -172,7 +172,7 @@ public struct EvalSet {
     public var segments: [Int32]?
     /// Already-binned rows (fork: MacBooster.fit(binned:validBinned:)); then
     /// featureMajor is unused.
-    var binned: MTLBuffer?
+    var binned: (bins: MTLBuffer, layout: BinLayout)?
     public init(featureMajor: [Float], rows: Int, labels: [Float]) {
         self.featureMajor = featureMajor
         self.rows = rows
@@ -239,7 +239,8 @@ struct BinParams {
     var numSamples: UInt32; var numFeatures: UInt32; var numBins: UInt32
     var rowStride: UInt32; var colStride: UInt32
     var useRows: UInt32 = 0
-    var row0: UInt32 = 0; var feat0: UInt32 = 0
+    var row0: UInt32 = 0; var feat0: UInt32 = 0; var sliceFeatures: UInt32 = 0
+    var tile0: UInt32 = 0; var stride: UInt32 = 0; var wideStart: UInt32 = 0
 }
 private struct RankParams {
     var numSamples: UInt32; var numGroups: UInt32; var topK: UInt32; var kind: UInt32
@@ -272,9 +273,7 @@ private struct FinParams {
     var numFeatures: UInt32; var numBins: UInt32; var numNodes: UInt32; var samplesPerGroup: UInt32
     var precise: UInt32; var numLive: UInt32
 }
-private struct CompactParams {
-    var numSamples: UInt32; var numFeatures: UInt32; var numBins: UInt32; var wideStart: UInt32
-}
+private struct CompactParams { var numSamples: UInt32; var stride: UInt32; var wideStart: UInt32 }
 private struct SubParams { var sliceLen: UInt32; var featStride: UInt32; var numLive: UInt32 }
 private struct InitParams { var rows: UInt32; var samplesPerGroup: UInt32; var numTiles: UInt32 }
 private struct DecideParams {
@@ -636,38 +635,29 @@ public final class MacBooster {
                            rowMajor: false), rows: rows, cols: cols)
         }
         let nBins = params.numBins
-        var featFlags = [UInt8](repeating: 0, count: cols)
-        for f in params.categoricalFeatures { featFlags[f] = 1 }
         let edges = Binner.computeEdges(featureMajor: X, rows: rows, cols: cols,
                                         numBins: nBins,
                                         categorical: params.categoricalFeatures)
-        let numTiles = (cols + tileF - 1) / tileF
-        let binsBuf = engine.makeBuffer(length: rows * numTiles * tileF)
-        let cb = engine.queue.makeCommandBuffer()!
-        engine.dispatch(cb, "bin_data",
-                        buffers: [engine.makeBuffer(X), engine.makeBuffer(edges),
-                                  binsBuf, engine.makeBuffer(featFlags)],
-                        params: BinParams(numSamples: UInt32(rows),
-                                          numFeatures: UInt32(cols),
-                                          numBins: UInt32(nBins),
-                                          rowStride: 1,
-                                          colStride: UInt32(rows)),
-                        grid: MTLSize(width: rows, height: cols, depth: 1),
-                        threadgroup: MTLSize(width: tgSize, height: 1, depth: 1))
-        try engine.run(cb)
+        // A .mbds dataset holds every feature at 8 bits.
+        let binsBuf = try X.withUnsafeBufferPointer { xp in
+            try binFloats(MatrixView(base: xp.baseAddress!, rows: rows, cols: cols, rowMajor: false),
+                          edges: edges, layout: .wide(cols: cols, numBins: nBins),
+                          categorical: params.categoricalFeatures)
+        }
         let bins = [UInt8](UnsafeBufferPointer(
             start: binsBuf.contents().bindMemory(to: UInt8.self, capacity: binsBuf.length),
-            count: rows * numTiles * tileF))
+            count: rows * ((cols + tileF - 1) / tileF) * tileF))
         return BinnedDataset(rows: rows, cols: cols, numBins: nBins,
                              categorical: params.categoricalFeatures,
                              featureNames: featureNames, labels: labels,
                              bins: bins, edges: edges)
     }
 
-    /// GPU-resident pre-binned input (feature selection's shadow matrix):
-    /// tiled bin bytes that never exist host-side.
+    /// GPU-resident pre-binned input (a BinnedMatrix, feature selection's
+    /// shadow matrix): bins that never exist host-side.
     struct GPUBinned {
-        let bins: MTLBuffer          // tiled layout, `cols` features wide
+        let bins: MTLBuffer
+        let layout: BinLayout
         let edges: [Float]
         let categorical: Set<Int>
         let numBins: Int
@@ -782,7 +772,6 @@ public final class MacBooster {
         var rawEdges: [Float]?
         var nBinsChosen = gpuBinned?.numBins ?? prebinned?.numBins ?? params.numBins
         if gpuBinned == nil && prebinned == nil, let X {
-            try engine.checkBufferLength(rows * ((cols + tileF - 1) / tileF) * tileF, "the binned matrix")
             let (e, nb) = try computeRawEdges(view: X, numBins: nBinsChosen,
                                        categorical: categorical, mode: params.binMode)
             nBinsChosen = nb
@@ -813,7 +802,6 @@ public final class MacBooster {
         let featFlagsBuf = engine.makeBuffer(featFlags)
         let catIndex = (0..<cols).filter { featFlags[$0] == 1 }.map { UInt32($0) }
         let catIndexBuf = engine.makeBuffer(catIndex.isEmpty ? [UInt32(0)] : catIndex)
-        let numTiles = (cols + tileF - 1) / tileF
         // Grad AND hess quantisation scales are GPU-reduced per tree
         // (dynamic), so unbounded hessians (poisson/tweedie), sample
         // weights and GOSS amplification all keep full 7-bit precision.
@@ -821,75 +809,75 @@ public final class MacBooster {
             ? (1 - params.gossTopRate) / params.gossOtherRate : 1
 
         // --- Binning (train + optional valid, same edges) -----------------
-        // With a prebinned dataset the train matrix is already binned; only
-        // an optional raw valid set still goes through bin_data.
+        // The fit reads one binned matrix, in the lanes its histograms use
+        // (fork, see HistLanes and BinLayout): a feature at 4 bits where its
+        // bins allow it, at 8 otherwise. Raw input is binned straight into
+        // them and a Dataset is stored in them, so the bins exist once; the
+        // trees are the same whatever the lanes.
         var t0 = Clock.now()
-        let edges: [Float]
-        let binsBuf: MTLBuffer
-        let validBinsBuf = valid.map { $0.binned ?? engine.makeBuffer(length: $0.rows * numTiles * tileF) }
-        if let gb = gpuBinned {
-            edges = gb.edges
-            binsBuf = gb.bins
-        } else if let ds = prebinned {
-            edges = ds.edges
-            binsBuf = engine.makeBuffer(ds.bins)
-        } else {
-            edges = rawEdges!
-            binsBuf = engine.makeBuffer(length: rows * numTiles * tileF)
-        }
-        if prebinned == nil && gpuBinned == nil {
-            // Zero-copy when the caller's matrix is page-aligned (fork).
-            try binFloats(X!, edges: edges, numBins: nBins, featFlags: featFlagsBuf, into: binsBuf)
-        }
-        if let v = valid, let vb = validBinsBuf, v.binned == nil {
-            let cb = engine.queue.makeCommandBuffer()!
-            engine.dispatch(cb, "bin_data",
-                            buffers: [engine.makeBuffer(v.featureMajor), engine.makeBuffer(edges), vb,
-                                      featFlagsBuf],
-                            params: BinParams(numSamples: UInt32(v.rows),
-                                              numFeatures: UInt32(cols),
-                                              numBins: UInt32(nBins),
-                                              rowStride: 1,
-                                              colStride: UInt32(v.rows)),
-                            grid: MTLSize(width: v.rows, height: cols, depth: 1),
-                            threadgroup: MTLSize(width: tgSize, height: 1, depth: 1))
-            try engine.run(cb)
-        }
-        timings.binning = Clock.since(t0)
-
-        // Histogram lanes (fork, see HistLanes): packed 4-bit, mixed, or the
-        // 8-bit matrix as it is. Routing, prediction and datasets keep the
-        // 8-bit matrix, and the trees are the same in all three.
-        let (lanes, fourBit) = MacBooster.histLanes(edges: edges, cols: cols, numBins: nBins,
-                                                    categorical: categorical)
+        let edges = gpuBinned?.edges ?? prebinned?.edges ?? rawEdges!
+        let layout = MacBooster.layout(edges: edges, cols: cols, numBins: nBins,
+                                       categorical: categorical)
+        let lanes = layout.lanes, fourBit = layout.fourBit
         // Narrow features of a mixed fit: only bins 0..13, the top data bin
         // and the missing bin ever hold rows.
         let narrow = lanes == .mixed ? fourBit : [Bool](repeating: false, count: cols)
-        // Where each feature sits in the packed copy: the 4-bit features in
-        // order, 16 to a tile, then the 8-bit ones, 8 to a tile. With `wide`
-        // this is the binned matrix itself.
-        let tiles4 = (fourBit.reduce(0) { $0 + ($1 ? 1 : 0) } + 15) / 16
-        var packTile = [Int](repeating: 0, count: cols), packLane = [Int](repeating: 0, count: cols)
-        var placed4 = 0, placed8 = 0
-        for f in 0..<cols {
-            if fourBit[f] {
-                packTile[f] = placed4 / 16; packLane[f] = placed4 % 16; placed4 += 1
-            } else {
-                packTile[f] = tiles4 + placed8 / tileF; packLane[f] = placed8 % tileF; placed8 += 1
-            }
-        }
-        let hTiles = tiles4 + (placed8 + tileF - 1) / tileF
-        let hStride = lanes == .wide ? tileF : 16      // feature-map entries per tile
+        let tiles4 = layout.tiles4, hTiles = layout.tiles
+        let hStride = layout.stride                    // feature-map entries per tile
         let laneShift: UInt32 = lanes == .wide ? 24 : 16
-        var packMap = [UInt32](repeating: UInt32.max, count: hTiles * hStride)
-        for f in 0..<cols { packMap[packTile[f] * hStride + packLane[f]] = UInt32(f) }
-        let packKernel = lanes == .wide ? "compact_bins" : lanes == .packed ? "compact_bins4"
-                                                                           : "compact_bins_mixed"
+        let packMap = layout.featMap
         func histName(_ precise: Bool) -> String {
             (lanes == .wide ? "build_histograms" : lanes == .packed ? "build_histograms4"
                                                                    : "build_histograms_mixed")
                 + (precise ? "_precise" : "")
         }
+        var given: (bins: MTLBuffer, layout: BinLayout)?
+        if let gb = gpuBinned {
+            given = (gb.bins, gb.layout)
+        } else if let ds = prebinned {
+            given = (engine.makeBuffer(ds.bins), .wide(cols: cols, numBins: nBins))
+        }
+        let binsBuf: MTLBuffer
+        if let g = given, g.layout != layout {
+            // Bins that came in other lanes (a .mbds dataset or shadow
+            // features, at 8 bits; a Dataset made under another
+            // MACBOOST_BIN4): the fit reads a copy in its own.
+            try engine.checkBufferLength(rows * hTiles * 8, "the binned matrix")
+            binsBuf = engine.makeBuffer(length: rows * hTiles * 8)
+            let from = engine.makeBuffer(g.layout.pos), none = engine.makeBuffer(length: 16)
+            let cb = engine.queue.makeCommandBuffer()!
+            engine.dispatch(cb, "take_columns",
+                            buffers: [g.bins, g.bins, binsBuf,
+                                      engine.makeBuffer((0..<cols).map { UInt32($0) }), none, none,
+                                      from, from, engine.makeBuffer(packMap)],
+                            params: TakeParams(srcRows: UInt32(rows), dstRows: UInt32(rows),
+                                               firstTile: 0, flags: 0, stride: UInt32(hStride),
+                                               wideStart: UInt32(tiles4), numBins: UInt32(nBins)),
+                            grid: MTLSize(width: rows, height: hTiles, depth: 1),
+                            threadgroup: MTLSize(width: tgSize, height: 1, depth: 1))
+            try engine.run(cb)
+        } else {
+            binsBuf = try given?.bins
+                ?? binFloats(X!, edges: edges, layout: layout, categorical: categorical)
+        }
+        given = nil
+        // Where each feature is in the bins (the shaders' bin_at).
+        let posBuf = engine.makeBuffer(layout.pos)
+        var validBinsBuf: MTLBuffer?
+        var validPosBuf = posBuf
+        if let v = valid {
+            if let b = v.binned {
+                validBinsBuf = b.bins
+                validPosBuf = engine.makeBuffer(b.layout.pos)
+            } else {
+                validBinsBuf = try v.featureMajor.withUnsafeBufferPointer { vp in
+                    try binFloats(MatrixView(base: vp.baseAddress!, rows: v.rows, cols: cols,
+                                             rowMajor: false),
+                                  edges: edges, layout: layout, categorical: categorical)
+                }
+            }
+        }
+        timings.binning = Clock.since(t0)
         // Mixed lanes: a narrow feature uses 16 of its numBins histogram bins, so the
         // kernels that visit every bin of a slice (finalize, the two subtractions)
         // visit the `numLive` listed ones instead. Split search skips them too
@@ -1210,10 +1198,12 @@ public final class MacBooster {
         let tileListBufs = featMaskBufs.map { _ in engine.makeBuffer(length: hTiles * 4) }
         let featMapBufs = featMaskBufs.map { _ in engine.makeBuffer(length: hTiles * hStride * 4) }
         // Compact copy: when the built features fit in clearly fewer tiles
-        // than the tiles holding them, the pack kernel copies them into a
+        // than the tiles holding them, compact_lanes copies them into a
         // dense matrix once per tree and histograms read that. Sized for the
         // expected selected count plus ~4 sigma; a tree needing more tiles
-        // falls back to reading the whole (packed) matrix.
+        // falls back to reading the whole matrix. lanePos: where each lane
+        // of the copy comes from.
+        let lanePosBufs = featMaskBufs.map { _ in engine.makeBuffer(length: hTiles * hStride * 4) }
         let allowedCount = maskBase.reduce(0) { $0 + Int($1) }
         let allowed4 = (0..<cols).reduce(0) { $0 + (maskBase[$1] != 0 && fourBit[$1] ? 1 : 0) }
         let selFraction = colsampling ? Double(params.featureFraction) : 1
@@ -1227,27 +1217,6 @@ public final class MacBooster {
         let compactBuf: MTLBuffer? = (colsampling || params.allowedFeatures != nil)
             && compactCap * 4 <= hTiles * 3
             ? engine.makeBuffer(length: rows * compactCap * 8) : nil
-        // The whole matrix in packed lanes, written at first use (queue order
-        // puts it after binning and before the tree that asked). A fit whose
-        // trees all read compact copies never needs it.
-        var packedBuf: MTLBuffer?
-        // Committed while a tree is being encoded, so it cannot be waited for
-        // (and fail) there: drainPending checks it with the first tree.
-        var packedCB: MTLCommandBuffer?
-        func packedBins() -> MTLBuffer {
-            if let b = packedBuf { return b }
-            let b = engine.makeBuffer(length: rows * hTiles * 8)
-            let cb = engine.queue.makeCommandBuffer()!
-            engine.dispatch(cb, packKernel, buffers: [binsBuf, b, engine.makeBuffer(packMap)],
-                            params: CompactParams(numSamples: UInt32(rows), numFeatures: UInt32(cols),
-                                                  numBins: UInt32(nBins), wideStart: UInt32(tiles4)),
-                            grid: MTLSize(width: rows, height: hTiles, depth: 1),
-                            threadgroup: MTLSize(width: tgSize, height: 1, depth: 1))
-            cb.commit()
-            packedCB = cb
-            packedBuf = b
-            return b
-        }
         // `wideStart`: the first tile of the matrix the histograms read that
         // holds 8-bit features (mixed lanes).
         func fillBuildPlan(_ i: Int) -> (tiles: Int, compact: Bool, wideStart: Int) {
@@ -1255,6 +1224,7 @@ public final class MacBooster {
             let bm = buildMaskBufs[i].contents().bindMemory(to: UInt8.self, capacity: cols)
             let tl = tileListBufs[i].contents().bindMemory(to: UInt32.self, capacity: hTiles)
             let fm = featMapBufs[i].contents().bindMemory(to: UInt32.self, capacity: hTiles * hStride)
+            let lp = lanePosBufs[i].contents().bindMemory(to: UInt32.self, capacity: hTiles * hStride)
             var sel4: [UInt32] = [], sel8: [UInt32] = []
             var lanesOf = [UInt32](repeating: 0, count: hTiles)
             for f in 0..<cols {
@@ -1262,7 +1232,7 @@ public final class MacBooster {
                 bm[f] = build ? 1 : 0
                 guard build else { continue }
                 if fourBit[f] { sel4.append(UInt32(f)) } else { sel8.append(UInt32(f)) }
-                lanesOf[packTile[f]] |= 1 << UInt32(packLane[f])
+                lanesOf[layout.tile(f)] |= 1 << UInt32(layout.lane(f))
             }
             let n = lanesOf.reduce(0) { $0 + ($1 != 0 ? 1 : 0) }
             let c4 = (sel4.count + 15) / 16, c8 = (sel8.count + tileF - 1) / tileF
@@ -1271,6 +1241,9 @@ public final class MacBooster {
                 for j in 0..<(ct * hStride) { fm[j] = UInt32.max }
                 for (j, f) in sel4.enumerated() { fm[(j / 16) * hStride + j % 16] = f }
                 for (j, f) in sel8.enumerated() { fm[(c4 + j / tileF) * hStride + j % tileF] = f }
+                for j in 0..<(ct * hStride) {
+                    lp[j] = fm[j] == UInt32.max ? UInt32.max : layout.pos[Int(fm[j])]
+                }
                 for c in 0..<c4 {
                     let used = min(16, sel4.count - c * 16)
                     tl[c] = UInt32(c) | (UInt32((1 << used) - 1) << laneShift)
@@ -1510,13 +1483,13 @@ public final class MacBooster {
                 let masks = engine.makeBuffer(tr.catMask.isEmpty ? [UInt32](repeating: 0, count: nodes * 8)
                                                                   : tr.catMask)
                 let bufs = [engine.makeBuffer(splits), engine.makeBuffer(tr.leaf), masks]
-                e.dispatch("predict_tree_binned", buffers: [binsBuf, predsBuf] + bufs,
+                e.dispatch("predict_tree_binned", buffers: [binsBuf, predsBuf] + bufs + [posBuf],
                            params: PredictParams(numSamples: UInt32(rows), maxDepth: UInt32(depth),
                                                  numBins: UInt32(nBins), predOffset: UInt32((t % K) * rows)),
                            grid: MTLSize(width: rows, height: 1, depth: 1),
                            threadgroup: MTLSize(width: tgSize, height: 1, depth: 1))
                 if let v = valid, let vb = validBinsBuf, let vp = validPredsBuf {
-                    e.dispatch("predict_tree_binned", buffers: [vb, vp] + bufs,
+                    e.dispatch("predict_tree_binned", buffers: [vb, vp] + bufs + [validPosBuf],
                                params: PredictParams(numSamples: UInt32(v.rows), maxDepth: UInt32(depth),
                                                      numBins: UInt32(nBins),
                                                      predOffset: UInt32((t % K) * v.rows)),
@@ -1624,10 +1597,6 @@ public final class MacBooster {
         func drainPending(keep: Int) throws {
             while pending.count > keep {
                 let (idx, pcb) = pending.removeFirst()
-                if let cb = packedCB {
-                    try engine.wait(cb)
-                    packedCB = nil
-                }
                 try engine.wait(pcb)
                 let k = idx % pipelineDepth
                 let nsPtr = nodeSplitsBufs[k].contents()
@@ -1711,7 +1680,7 @@ public final class MacBooster {
                 if mul != 0 {
                     e.dispatch("predict_tree_binned",
                                buffers: [binsBuf, predsBuf, dartSplits[j],
-                                         engine.makeBuffer(leaf.map { $0 * mul }), dartCats[j]],
+                                         engine.makeBuffer(leaf.map { $0 * mul }), dartCats[j], posBuf],
                                params: PredictParams(numSamples: UInt32(rows), maxDepth: UInt32(maxDepth),
                                                      numBins: UInt32(nBins), predOffset: UInt32(c * rows)),
                                grid: rowGrid, threadgroup: tg1D)
@@ -1719,7 +1688,7 @@ public final class MacBooster {
                 if vmul != 0, let v = valid, let vb = validBinsBuf, let vp = validPredsBuf {
                     e.dispatch("predict_tree_binned",
                                buffers: [vb, vp, dartSplits[j],
-                                         engine.makeBuffer(leaf.map { $0 * vmul }), dartCats[j]],
+                                         engine.makeBuffer(leaf.map { $0 * vmul }), dartCats[j], validPosBuf],
                                params: PredictParams(numSamples: UInt32(v.rows), maxDepth: UInt32(maxDepth),
                                                      numBins: UInt32(nBins), predOffset: UInt32(c * v.rows)),
                                grid: MTLSize(width: v.rows, height: 1, depth: 1), threadgroup: tg1D)
@@ -1797,7 +1766,7 @@ public final class MacBooster {
             let activeTiles = plan.tiles
             let tileListBuf = tileListBufs[planIdx], buildMaskBuf = buildMaskBufs[planIdx]
             let featMapBuf = featMapBufs[planIdx]
-            let histBinsBuf = plan.compact ? compactBuf! : (lanes == .wide ? binsBuf : packedBins())
+            let histBinsBuf = plan.compact ? compactBuf! : binsBuf
             var lwParams = lwParamsBase
             lwParams.numTiles = UInt32(activeTiles)
             if !samplingActive {
@@ -1809,9 +1778,8 @@ public final class MacBooster {
             let cb = engine.queue.makeCommandBuffer()!
             var e = engine.beginCompute(cb)
             if plan.compact {
-                e.dispatch(packKernel, buffers: [binsBuf, compactBuf!, featMapBuf],
-                           params: CompactParams(numSamples: UInt32(rows), numFeatures: UInt32(cols),
-                                                 numBins: UInt32(nBins),
+                e.dispatch("compact_lanes", buffers: [binsBuf, compactBuf!, lanePosBufs[planIdx]],
+                           params: CompactParams(numSamples: UInt32(rows), stride: UInt32(hStride),
                                                  wideStart: UInt32(plan.wideStart)),
                            grid: MTLSize(width: rows, height: activeTiles, depth: 1),
                            threadgroup: tg1D)
@@ -1967,7 +1935,7 @@ public final class MacBooster {
                                          leafMaskBuf, lwSpecBuf, lwSlotMapBuf, lwSegIOBuf,
                                          splitResBuf, binsBuf, orderABuf, orderBBuf,
                                          statsBuf, lwArgsBuild, lwArgsSub, lwArgsFind,
-                                         splitMaskBuf, lwArgsFindCat],
+                                         splitMaskBuf, lwArgsFindCat, posBuf],
                                params: lwParams,
                                grid: MTLSize(width: 1, height: 1, depth: 1),
                                threadgroup: tg1D, threadgroupGrid: true)
@@ -2032,7 +2000,7 @@ public final class MacBooster {
                            threadgroup: MTLSize(width: 1, height: 1, depth: 1))
                 engine.dispatch(cb, "partition_count",
                            buffers: [binsBuf, orderABuf, leafMaskBuf, groupLeftBuf,
-                                     lwSpecBuf],
+                                     lwSpecBuf, posBuf],
                            params: lwParams,
                            grid: MTLSize(width: maxSegGroups, height: 1, depth: 1),
                            threadgroup: tg1D, threadgroupGrid: true)
@@ -2043,7 +2011,7 @@ public final class MacBooster {
                            threadgroup: MTLSize(width: 1, height: 1, depth: 1))
                 engine.dispatch(cb, "partition_scatter",
                            buffers: [binsBuf, orderABuf, leafMaskBuf, groupLeftBuf,
-                                     partTotalsBuf, orderBBuf, lwSpecBuf],
+                                     partTotalsBuf, orderBBuf, lwSpecBuf, posBuf],
                            params: lwParams,
                            grid: MTLSize(width: maxSegGroups, height: 1, depth: 1),
                            threadgroup: tg1D, threadgroupGrid: true)
@@ -2108,7 +2076,7 @@ public final class MacBooster {
             e = engine.beginCompute(cb)
             e.dispatch("predict_tree_binned",
                        buffers: [binsBuf, predsBuf, nodeSplitsBuf,
-                                 leafValuesBuf, catMaskBuf],
+                                 leafValuesBuf, catMaskBuf, posBuf],
                        params: PredictParams(numSamples: UInt32(rows),
                                              maxDepth: UInt32(maxDepth),
                                              numBins: UInt32(nBins),
@@ -2116,7 +2084,7 @@ public final class MacBooster {
                        grid: rowGrid, threadgroup: tg1D)
             if let v = valid, let vb = validBinsBuf, let vp = validPredsBuf {
                 e.dispatch("predict_tree_binned",
-                           buffers: [vb, vp, nodeSplitsBuf, leafValuesBuf, catMaskBuf],
+                           buffers: [vb, vp, nodeSplitsBuf, leafValuesBuf, catMaskBuf, validPosBuf],
                            params: PredictParams(numSamples: UInt32(v.rows),
                                                  maxDepth: UInt32(maxDepth),
                                                  numBins: UInt32(nBins),
@@ -2126,7 +2094,7 @@ public final class MacBooster {
             }
             if leafRenewal {
                 e.dispatch("assign_leaves",
-                           buffers: [binsBuf, nodeSplitsBuf, catMaskBuf, leafIdxBuf],
+                           buffers: [binsBuf, nodeSplitsBuf, catMaskBuf, leafIdxBuf, posBuf],
                            params: PredictParams(numSamples: UInt32(rows),
                                                  maxDepth: UInt32(maxDepth),
                                                  numBins: UInt32(nBins),
@@ -2168,7 +2136,7 @@ public final class MacBooster {
                     let cb2 = engine.queue.makeCommandBuffer()!
                     engine.dispatch(cb2, "predict_tree_binned",
                                     buffers: [binsBuf, predsBuf, nodeSplitsBuf,
-                                              lwDeltaBuf, catMaskBuf],
+                                              lwDeltaBuf, catMaskBuf, posBuf],
                                     params: PredictParams(numSamples: UInt32(rows),
                                                           maxDepth: UInt32(maxDepth),
                                                           numBins: UInt32(nBins),
@@ -2177,7 +2145,7 @@ public final class MacBooster {
                     if let v = valid, let vb = validBinsBuf, let vp = validPredsBuf {
                         engine.dispatch(cb2, "predict_tree_binned",
                                         buffers: [vb, vp, nodeSplitsBuf,
-                                                  lwDeltaBuf, catMaskBuf],
+                                                  lwDeltaBuf, catMaskBuf, validPosBuf],
                                         params: PredictParams(numSamples: UInt32(v.rows),
                                                               maxDepth: UInt32(maxDepth),
                                                               numBins: UInt32(nBins),
@@ -2340,7 +2308,7 @@ public final class MacBooster {
             let activeTiles = plan.tiles
             let tileListBuf = tileListBufs[planIdx], buildMaskBuf = buildMaskBufs[planIdx]
             let featMapBuf = featMapBufs[planIdx]
-            let histBinsBuf = plan.compact ? compactBuf! : (lanes == .wide ? binsBuf : packedBins())
+            let histBinsBuf = plan.compact ? compactBuf! : binsBuf
             e.dispatch("init_tree",
                             buffers: [segStartL[0], buildCountL[0], activeTotalL[0],
                                       numDeriveBuf, histArgsL[0], routeArgsL[0], boundsBuf],
@@ -2350,9 +2318,8 @@ public final class MacBooster {
                             grid: MTLSize(width: 1, height: 1, depth: 1),
                             threadgroup: MTLSize(width: 1, height: 1, depth: 1))
             if plan.compact {
-                e.dispatch(packKernel, buffers: [binsBuf, compactBuf!, featMapBuf],
-                           params: CompactParams(numSamples: UInt32(rows), numFeatures: UInt32(cols),
-                                                 numBins: UInt32(nBins),
+                e.dispatch("compact_lanes", buffers: [binsBuf, compactBuf!, lanePosBufs[planIdx]],
+                           params: CompactParams(numSamples: UInt32(rows), stride: UInt32(hStride),
                                                  wideStart: UInt32(plan.wideStart)),
                            grid: MTLSize(width: rows, height: activeTiles, depth: 1),
                            threadgroup: tg1D)
@@ -2416,7 +2383,7 @@ public final class MacBooster {
                                                   segStartL[d],
                                                   terminal ? segCursorL[d] : segCursorL[d + 1],
                                                   activeTotalL[d], nodeSplitsBuf, leafValuesBuf,
-                                                  catMaskBuf, binsBuf, predsBuf],
+                                                  catMaskBuf, binsBuf, predsBuf, posBuf],
                                         params: RouteParams(levelStart: UInt32((1 << d) - 1),
                                                             numLevel: UInt32(1 << d),
                                                             numSamples: UInt32(rows),
@@ -2547,7 +2514,7 @@ public final class MacBooster {
             encodeRoute(maxDepth - 1, terminal: true)
             if leafRenewal {
                 e.dispatch("assign_leaves",
-                                buffers: [binsBuf, nodeSplitsBuf, catMaskBuf, leafIdxBuf],
+                                buffers: [binsBuf, nodeSplitsBuf, catMaskBuf, leafIdxBuf, posBuf],
                                 params: PredictParams(numSamples: UInt32(rows),
                                                       maxDepth: UInt32(maxDepth),
                                                       numBins: UInt32(nBins),
@@ -2559,7 +2526,7 @@ public final class MacBooster {
                 // rows; walk the finished tree for EVERY row instead.
                 e.dispatch("predict_tree_binned",
                                 buffers: [binsBuf, predsBuf, nodeSplitsBuf,
-                                          leafValuesBuf, catMaskBuf],
+                                          leafValuesBuf, catMaskBuf, posBuf],
                                 params: PredictParams(numSamples: UInt32(rows),
                                                       maxDepth: UInt32(maxDepth),
                                                       numBins: UInt32(nBins),
@@ -2568,7 +2535,7 @@ public final class MacBooster {
             }
             if !leafRenewal, let v = valid, let vb = validBinsBuf, let vp = validPredsBuf {
                 e.dispatch("predict_tree_binned",
-                                buffers: [vb, vp, nodeSplitsBuf, leafValuesBuf, catMaskBuf],
+                                buffers: [vb, vp, nodeSplitsBuf, leafValuesBuf, catMaskBuf, validPosBuf],
                                 params: PredictParams(numSamples: UInt32(v.rows),
                                                       maxDepth: UInt32(maxDepth),
                                                       numBins: UInt32(nBins),
@@ -2612,7 +2579,7 @@ public final class MacBooster {
                 let cb2 = engine.queue.makeCommandBuffer()!
                 engine.dispatch(cb2, "predict_tree_binned",
                                 buffers: [binsBuf, predsBuf, nodeSplitsBuf,
-                                          leafValuesBuf, catMaskBuf],
+                                          leafValuesBuf, catMaskBuf, posBuf],
                                 params: PredictParams(numSamples: UInt32(rows),
                                                       maxDepth: UInt32(maxDepth),
                                                       numBins: UInt32(nBins),
@@ -2620,7 +2587,7 @@ public final class MacBooster {
                                 grid: rowGrid, threadgroup: tg1D)
                 if let v = valid, let vb = validBinsBuf, let vp = validPredsBuf {
                     engine.dispatch(cb2, "predict_tree_binned",
-                                    buffers: [vb, vp, nodeSplitsBuf, leafValuesBuf, catMaskBuf],
+                                    buffers: [vb, vp, nodeSplitsBuf, leafValuesBuf, catMaskBuf, validPosBuf],
                                     params: PredictParams(numSamples: UInt32(v.rows),
                                                           maxDepth: UInt32(maxDepth),
                                                           numBins: UInt32(nBins),

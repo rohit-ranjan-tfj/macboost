@@ -52,9 +52,9 @@ Accuracy is unaffected.
   - `ds.add_columns(X_new)` and `Dataset.hstack([a, b])`: more columns. The first
     Dataset's memory is shared rather than copied, so a baseline and its variants fit in
     memory together.
-  - `ds.info`: bins per column, and whether fits read the Dataset on the 4-bit path
-    (`info["lanes"]` is `"4-bit"`, `"mixed"` or `"8-bit"`), so a pipeline can assert
-    that a column change did not slow every fit.
+  - `ds.info`: bins per column, and whether the Dataset is stored, and so read by
+    fits, on the 4-bit path (`info["lanes"]` is `"4-bit"`, `"mixed"` or `"8-bit"`), so a
+    pipeline can assert that a column change did not slow every fit.
   - `ds.edges` and `Dataset(X, edges=...)`: export the bin edges and bin other data
     with them later. `Dataset(X, edge_rows=rows)` computes the edges from chosen rows
     only (a training period) and bins every row with them.
@@ -63,6 +63,10 @@ Accuracy is unaffected.
     quantile level within its own segment (per-group quintiles and the like).
   - Large inputs are binned a slice (1 GiB) at a time, so the GPU holds the bins and
     one slice of the input rather than the bins and all of it.
+  - Columns with at most 15 distinct values are stored at 4 bits, and a fit reads the
+    Dataset where it is, without a copy of its own. 7.2M rows x 1,048 uint8 columns (22
+    with 255 levels, the rest with 5) take 3.9 GB (`ds.nbytes`), and 17.4M such rows
+    train on a 16 GB machine.
 - `fit(dataset, init_model=model)`: continue training on a Dataset, not only on raw `X`.
 - `metric="corr"` / `"spearman"`, optionally averaged over segments (`eval_segment=`), and
   `macboost.segment_scores(...)`.
